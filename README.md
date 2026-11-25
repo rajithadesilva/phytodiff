@@ -220,6 +220,10 @@ DiffTS checkpoints remain under `outputs/diffts/points/` and
 `outputs/aggfm/<dataset>/<view_combination>/`. Each backend retains its own
 configuration, checkpoint schema, and compatibility checks.
 
+Run `make stage2-ablate-aggfm-seeds` to train six AG-GFM models in Docker with
+50%, 40%, 30%, 20%, 10%, and 0% latent seeds at a default budget of 128 seeds.
+See the [seed ablation settings and output paths](docs/AGGFM.md#seed-split-ablation).
+
 ### Evaluate, infer, and visualise
 
 For an AG-GFM model trained on the default combined/all-view configuration:

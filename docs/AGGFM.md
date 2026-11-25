@@ -179,6 +179,27 @@ docker compose -f docker/docker-compose.yml run --rm train \
   model.encoder.checkpoint=outputs/encoder/combined/kpconvx/best.ckpt
 ```
 
+## Seed split ablation
+
+```bash
+make stage2-ablate-aggfm-seeds
+```
+
+This trains six AG-GFM models sequentially in the Docker `train` service with
+50%, 40%, 30%, 20%, 10%, and 0% latent seeds. Each run uses the same dataset,
+views, Stage 1 checkpoint, and training settings. The configured seed budget
+is `STAGE2_MAX_NODES` (128 by default for the ablation). The sweep rounds the
+latent count to the nearest whole seed and allocates the remaining slots to
+observed seeds.
+Observed seed sampling can return fewer candidates when the input has too few
+points that meet the minimum spacing.
+
+Each split writes its checkpoints, resolved config, and validation metrics to
+`outputs/aggfm/<dataset>/<ordered_views>/seed_ablation/latent_<percent>pct/`.
+Set `STAGE2_AGGFM_ABLATION_OUTPUT` to use a different sweep directory. To resume
+one split, use `stage2-train-aggfm` with that split's `last.ckpt`, output
+directory, matching seed counts, and `STAGE2_MAX_NODES=128` for the default budget.
+
 ## Checkpoints and resume
 
 Default checkpoint directories are `outputs/aggfm/<dataset>/<ordered_views>/`.
