@@ -410,11 +410,12 @@ class AGGFMTests(unittest.TestCase):
                                               f"STAGE2_DATASET={source}", "STAGE2_PCL_TYPES=side"], cwd=root, text=True)
             self.assertIn(f"data.dataset={source}", result)
             self.assertIn("data.pcl_types=[side]", result)
-            self.assertIn("data.max_nodes=128", result)
+            self.assertIn("data.max_nodes=256", result)
             self.assertIn("docker compose", result)
 
-    def test_seed_budget_defaults_to_configured_capacity(self):
+    def test_default_seed_budget_is_capped_by_node_limit(self):
         cfg, _ = load_config("aggfm", ["fruit.enabled=false"])
+        self.assertEqual(cfg.data.max_nodes, 256)
         self.assertEqual(cfg.model.aggfm.observed_seeds, 128)
         self.assertEqual(tiny_config("data.max_nodes=8").model.aggfm.observed_seeds, 8)
 

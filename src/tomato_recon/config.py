@@ -100,6 +100,8 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
             raise ValueError("DiffTS max_points must be at least two")
     if stage == "aggfm":
         settings = cfg.model.aggfm
+        if settings.observed_seeds is None:
+            settings.observed_seeds = min(128, int(cfg.data.max_nodes))
         if not 1 <= int(settings.observed_seeds) <= int(cfg.data.max_nodes):
             raise ValueError("AG-GFM observed_seeds must be in 1..data.max_nodes")
         for key in ("hidden_dim", "heads", "blocks", "max_points", "memory_points", "graph_neighbors"):

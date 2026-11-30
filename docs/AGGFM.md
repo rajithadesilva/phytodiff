@@ -131,7 +131,7 @@ make stage2-train STAGE2_MODEL=aggfm \
 make stage2-train-aggfm STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES="full"
 ```
 
-`STAGE2_EPOCHS=200`, `STAGE2_MAX_POINTS=8192`, `STAGE2_MAX_NODES=128`,
+`STAGE2_EPOCHS=200`, `STAGE2_MAX_POINTS=8192`, `STAGE2_MAX_NODES=256`,
 `STAGE2_BATCH_SIZE=16`, `STAGE2_LEARNING_RATE=0.0001`,
 `STAGE2_FLOW_STEPS=20`, `STAGE2_FREEZE_STAGE1=true`, and `STAGE2_STAGE1_LR=0.00001`
 are configurable. Batches accumulate gradients across variable-size plants,
@@ -159,10 +159,9 @@ make stage2-train-aggfm STAGE2_FREEZE_STAGE1=false \
   STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_finetuned
 ```
 
-The seed budget follows `data.max_nodes` (`STAGE2_MAX_NODES` in Make), which
-defaults to 128.
-Set `model.aggfm.observed_seeds` to a positive value up to that capacity to use
-fewer seeds.
+The seed budget defaults to 128, capped by `data.max_nodes` (`STAGE2_MAX_NODES`
+in Make). The node cap defaults to 256. Set `model.aggfm.observed_seeds` to a
+positive value up to the node cap to choose a different seed budget.
 For a direct Docker entry point:
 
 ```bash
