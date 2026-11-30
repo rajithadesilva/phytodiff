@@ -1,25 +1,20 @@
 # Anatomically Guided Graph Flow Matching (AG-GFM)
 
-AG-GFM is a separate Stage 2 backend. `STAGE2_MODEL` selects `diffts` (the default)
-or `aggfm`; it does not select a Stage 1 backbone, a DiffTS conditioning variant,
-a source dataset, or a point-cloud view. All commands below use the repository's
-Docker training service. No new Python dependencies are required.
+AG-GFM is a Stage 2 backend for skeleton reconstruction. Select it with
+`STAGE2_MODEL=aggfm` and configure the dataset and point-cloud views separately.
+The commands below use the Docker training service.
 
 `make help` lists the workflow commands. Use `stage2-train`, `stage2-evaluate`,
-`stage2-infer`, and `stage2-visualize` with `STAGE2_MODEL=aggfm`. Earlier command
-names remain available as aliases with the same options and output paths.
+`stage2-infer`, and `stage2-visualize` with `STAGE2_MODEL=aggfm`.
 
 ## Architecture and supervised objective
 
 1. **Anatomical seeds.** The complete trained Stage 1 `PointEncoder`, including
    semantic, skeleton, centreline-offset and junction heads, runs on the actual
-   input points. No cached validation predictions are loaded. Observed seeds
-   shift points by centreline offsets and use confidence-weighted farthest
-   sampling, with a minimum spacing to avoid duplicate candidates. Latent learned
-   queries combine the global feature with learned position/existence heads and
-   Gaussian perturbations. Defaults allocate at most 192 observed and 64 latent
-   candidates, for 256 slots. Short/duplicate input clouds can produce fewer
-   observed candidates. Learned organ probabilities can embed anatomical classes.
+   input points. Seed generation shifts those points by their predicted centreline
+   offsets and uses confidence-weighted farthest sampling with a minimum spacing.
+   The default budget is 128 seeds. Short or closely spaced input clouds can
+   produce fewer candidates. Learned organ probabilities can embed anatomical classes.
 2. **Structure-aware partial transport.** A SciPy Hungarian solver matches slots
    to unpadded full GT nodes. Costs combine Euclidean distance divided by
    `xyz_scale_m`, negative log organ probability, and L1 structural distance.
@@ -73,7 +68,7 @@ in `PlantGraph.postprocessing`, if it would prevent a connected tree.
 | --- | --- |
 | `models/stage2.py`, `stage2.py` | Lazy backend factory and selected CLI dispatcher |
 | `data/aggfm.py` | View adapter, annotation exposure, point-only input and split signatures |
-| `models/flow_matching/seeds.py` | Anatomical observed/latent candidates |
+| `models/flow_matching/seeds.py` | Anatomical candidates sampled from the input scan |
 | `models/flow_matching/matching.py` | Partial Hungarian OT and GT structural descriptors |
 | `models/flow_matching/transformer.py` | Query attention, local graph messages, parent/role heads |
 | `models/flow_matching/model.py` | Swappable seeds, pooled memory and vector field |
@@ -87,8 +82,6 @@ in `PlantGraph.postprocessing`, if it would prevent a connected tree.
 
 `create_stage2_model(name, cfg)` creates either backend lazily. The selected CLI
 is `python -m tomato_recon.stage2 {train,evaluate,infer,visualize} --model aggfm`.
-Existing `train_diffusion`, `train_diffts`, `evaluate_diffts`, `infer_diffts`, and
-`scripts/visualize_stage2_predictions.py` keep their original interfaces.
 
 ## Dataset and view selection
 
@@ -110,15 +103,14 @@ Stage 1. Checkpoint loading verifies Stage 1 architecture metadata and strictly
 loads every prediction head. Each selected source's preprocessing hashes must be
 covered by the Stage 1 checkpoint; a combined Stage 1 checkpoint can condition
 individual-source AG-GFM runs. Stage 1 padding capacity and AG-GFM slot capacity
-are independent. The default encoder is pretrained KPConvX; the existing encoder
-registry remains available for controlled experiments and CPU fixtures.
+are independent. The default encoder is pretrained KPConvX. The encoder registry
+also provides backbones for controlled experiments and CPU fixtures.
 
 ## Docker training commands
 
-Prepare the data and Stage 1 checkpoint using the existing workflows first.
-The default encoder checkpoint is the output of `make stage1-train`. To use an
-existing ablation checkpoint, add
-`STAGE2_ENCODER_CHECKPOINT=outputs/stage1_ablation_1/combined/kpconvx/best.ckpt`.
+Prepare the data and train a Stage 1 encoder first. The default encoder
+checkpoint is the output of `make stage1-train`. Set `STAGE2_ENCODER_CHECKPOINT`
+to select a compatible checkpoint from a different training run.
 
 ```bash
 make stage2-train STAGE2_MODEL=aggfm
@@ -139,8 +131,8 @@ make stage2-train STAGE2_MODEL=aggfm \
 make stage2-train-aggfm STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES="full"
 ```
 
-`STAGE2_EPOCHS=200`, `STAGE2_MAX_POINTS=8192`, `STAGE2_MAX_NODES=256`,
-`STAGE2_BATCH_SIZE=1`, `STAGE2_LEARNING_RATE=0.0001`,
+`STAGE2_EPOCHS=200`, `STAGE2_MAX_POINTS=8192`, `STAGE2_MAX_NODES=128`,
+`STAGE2_BATCH_SIZE=16`, `STAGE2_LEARNING_RATE=0.0001`,
 `STAGE2_FLOW_STEPS=20`, `STAGE2_FREEZE_STAGE1=true`, and `STAGE2_STAGE1_LR=0.00001`
 are configurable. Batches accumulate gradients across variable-size plants,
 then perform one optimizer update; no padded candidate attention is required.
@@ -150,10 +142,9 @@ scheduler. `STAGE2_PROCESSED_ROOT` overrides the processed data directory.
 Validation runs the flow model on the selected device. Pairwise distances and
 neighbor indices are shared across transformer blocks within each forward pass.
 Intermediate ODE steps compute velocity without the final parent, role and organ
-heads; the final pass still computes every head for reconstruction. Exact tree
-decoding and Hungarian assignment remain on the CPU, with arrays transferred in
-bulk to avoid scalar CUDA synchronization inside Python loops. These optimizations
-preserve the solver, step count and checkpoint parameter layout.
+heads. The final pass computes every head for reconstruction. Exact tree decoding
+and Hungarian assignment run on the CPU, with arrays transferred in bulk to avoid
+scalar CUDA synchronization inside Python loops.
 
 All architecture, matching, loss and ODE settings live in
 `configs/flow_matching/aggfm.yaml`, independent of DiffTS. Use
@@ -161,15 +152,17 @@ All architecture, matching, loss and ODE settings live in
 
 ```bash
 make stage2-train-aggfm STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES="side" \
-  STAGE2_MAX_NODES=128 \
-  STAGE2_AGGFM_OVERRIDES="model.aggfm.observed_seeds=96 model.aggfm.latent_seeds=32 model.aggfm.blocks=6 model.aggfm.matching.structure=0.5"
+  STAGE2_MAX_NODES=96 \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.blocks=6 model.aggfm.matching.structure=0.5"
 
 make stage2-train-aggfm STAGE2_FREEZE_STAGE1=false \
   STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_finetuned
 ```
 
-Observed plus latent counts must be positive and at most `STAGE2_MAX_NODES`.
-Change both counts when reducing that capacity below the default split.
+The seed budget follows `data.max_nodes` (`STAGE2_MAX_NODES` in Make), which
+defaults to 128.
+Set `model.aggfm.observed_seeds` to a positive value up to that capacity to use
+fewer seeds.
 For a direct Docker entry point:
 
 ```bash
@@ -178,27 +171,6 @@ docker compose -f docker/docker-compose.yml run --rm train \
   data.dataset=tomatowur 'data.pcl_types=[top_down]' \
   model.encoder.checkpoint=outputs/encoder/combined/kpconvx/best.ckpt
 ```
-
-## Seed split ablation
-
-```bash
-make stage2-ablate-aggfm-seeds
-```
-
-This trains six AG-GFM models sequentially in the Docker `train` service with
-50%, 40%, 30%, 20%, 10%, and 0% latent seeds. Each run uses the same dataset,
-views, Stage 1 checkpoint, and training settings. The configured seed budget
-is `STAGE2_MAX_NODES` (128 by default for the ablation). The sweep rounds the
-latent count to the nearest whole seed and allocates the remaining slots to
-observed seeds.
-Observed seed sampling can return fewer candidates when the input has too few
-points that meet the minimum spacing.
-
-Each split writes its checkpoints, resolved config, and validation metrics to
-`outputs/aggfm/<dataset>/<ordered_views>/seed_ablation/latent_<percent>pct/`.
-Set `STAGE2_AGGFM_ABLATION_OUTPUT` to use a different sweep directory. To resume
-one split, use `stage2-train-aggfm` with that split's `last.ckpt`, output
-directory, matching seed counts, and `STAGE2_MAX_NODES=128` for the default budget.
 
 ## Checkpoints and resume
 
@@ -212,20 +184,18 @@ make stage2-train STAGE2_MODEL=aggfm \
   STAGE2_RESUME=outputs/aggfm/tomatowur/top_down/last.ckpt
 ```
 
-`STAGE2_RESUME` is a path, not a string containing `--resume`. Direct training
-entry points accept `--resume PATH`. Resume restores epoch, best validation
+Set `STAGE2_RESUME` to a checkpoint path. Direct training entry points accept
+`--resume PATH`. Resume restores epoch, best validation
 score, early-stop counter, optimizer, LR scheduler and Python/NumPy/PyTorch/CUDA
-RNG states. AG-GFM checkpoints use schema `aggfm-stage2-v1`, architecture v1, and
-embed both AG-GFM and complete Stage 1 weights. They retain the resolved config,
-Stage 1 source path/SHA-256, selected dataset/views, preprocessing compatibility,
-exact plant/split signature and random seed. Scaler state is supported by the
-checkpoint API when supplied; the current float32 trainer does not use one.
+RNG states. Checkpoints embed the AG-GFM and complete Stage 1 weights and store
+the resolved config, Stage 1 source path and SHA-256, selected dataset and views,
+preprocessing compatibility, plant and split signature, and random seed. The
+checkpoint API accepts optional gradient scaler state.
 
 Resume rejects model, loss/matching configuration, dataset/view, preprocessing,
 split membership, seed, freeze/batch/LR and validation sampling incompatibility.
-Epoch limits and output paths may change. Resume and inference use embedded
-Stage 1 weights, so the original Stage 1 file is not needed after the run begins.
-DiffTS checkpoints retain their original schema and cannot load as AG-GFM.
+Epoch limits and output paths may change. Resume and inference use the embedded
+Stage 1 weights.
 
 ## Evaluation, inference and visualisation
 
@@ -268,13 +238,11 @@ docker compose -f docker/docker-compose.yml run --rm train \
   --steps 20 --seed 42 --output outputs/aggfm/tomatowur/top_down/inference/plant_000001
 ```
 
-Standalone input is an existing-contract NPZ containing `plant_id`, `xyz`, `rgb`,
-`normals`, `point_valid`, and `metadata_json`. No node, parent, label or graph
-arrays/files are opened. Partial views require the current view-algorithm
-metadata. Points must already be root-centred in metres with Z up using the
-existing preprocessing contract; arbitrary raw PLY input is not handled here.
-The inverse normalization transform is retained in the graph's source metadata.
-Exported XYZ remains in the same normalized metre frame as DiffTS.
+Standalone inference reads `plant_id`, `xyz`, `rgb`, `normals`, `point_valid`,
+and `metadata_json` from a processed NPZ. Partial views require view-algorithm
+metadata. Input points must be root-centred in metres with Z up. Exported XYZ
+uses this same frame, and the graph source metadata stores the inverse
+normalization transform.
 
 Evaluation reports node Chamfer, sampled-skeleton Chamfer (eight samples per edge
 plus endpoints), absolute node-count error, junction precision/recall/F1,
@@ -286,7 +254,7 @@ and per-view aggregates. Original visibility annotations support separately
 named annotated-group target recall/distances, without claiming they describe
 visibility under a newly selected partial view.
 
-Pillow panels display the input cloud, observed/latent seeds, selected
+Pillow panels display the input cloud, scan-derived seeds, selected
 intermediate flow states coloured by existence, final active nodes/tree, and GT.
 GT is loaded only by evaluation/visualisation. The full trajectory is also saved
 as NPZ for later analysis. Images, graphs, and trajectories are grouped into
@@ -307,24 +275,15 @@ outputs/aggfm/<dataset>/<view_combination>/
   inference/<plant>/            # choose STAGE2_INFER_OUTPUT per plant
     skeleton.json
     skeleton.ply
-    graph.json                  # existing PlantGraph schema
+    graph.json                  # PlantGraph
   visualizations/<split>/
     images/<view>/<plant>.png
     graphs/<view>/<plant>.json
     trajectories/<view>/<plant>.npz
 ```
 
-## DiffTS compatibility and limitations
+## Limitations
 
-- `make stage2-train` still runs both DiffTS variants. `stage2-train-diffts-points`,
-  `stage2-train-diffts-stage1`, `stage2-visualize-diffts-test`, legacy checkpoint paths,
-  and DiffTS internals are unchanged. Selected commands default to DiffTS unless
-  `STAGE2_MODEL=aggfm` is given. Legacy DiffTS training retains combined/all-view
-  restrictions and historical split-count checks; its selected evaluation
-  supports top-down or all three ordered views, standalone inference requires
-  top-down, and selected visualisation uses the test split and runs the original
-  visualisation once per selected view.
-  Unsupported selections produce errors instead of changing legacy behavior.
 - This is continuous existence transport with conditional parent prediction,
   not a discrete graph-flow solver. `flow.py` and `topology.py` can be replaced
   independently for later discrete solvers.
@@ -333,16 +292,13 @@ outputs/aggfm/<dataset>/<view_combination>/
   endpoint estimate used for auxiliary losses is one vector-field evaluation,
   while evaluation integrates the full ODE. These are numerical/modeling
   approximations rather than GT-assisted inference.
-- No additional GT nodes are synthesized beyond the original cache capacity.
-  Changing AG-GFM capacity does not alter the original annotations. Uncovered
-  targets are diagnosed explicitly when candidates are insufficient or rejected.
-- Visibility in exported nodes describes seed provenance, with this basis stored
-  in graph metadata. Cached visibility labels originate from the full scan and
-  cannot establish per-partial-view observed versus occluded branch accuracy.
-- Outputs are Stage 2 skeletons/graphs; downstream Stage 3–5 integration remains
-  subject to the existing repository's pending integration. No full training
-  experiment or reconstruction-quality benchmark is implied by smoke tests.
-- Evaluation uses a local seed generator and dropout-free model evaluation.
+- Training uses the full skeleton annotations from the cache. Matching metrics
+  report uncovered targets when candidates are insufficient or rejected.
+- Exported nodes inherit `observed` visibility from their scan-derived seeds.
+  Cached evaluation labels describe visibility in the full scan.
+- AG-GFM exports Stage 2 skeletons and graphs. Integration with Stages 3–5 is
+  pending.
+- Evaluation uses seeded point subsampling and dropout-free model evaluation.
   CUDA training reproducibility remains subject to PyTorch attention/kernel
   determinism limitations; the common deterministic setting uses `warn_only`.
 
@@ -352,7 +308,7 @@ The synthetic nine-node branching fixture covers complete Stage 1 head loading,
 seed differentiation, dummy assignments, structural-cost effects, flow/existence
 targets, parent masking, directed optimal trees, all dataset/view combinations,
 split isolation, checkpoint/RNG resume, target-free inference, geometry/topology
-metrics and legacy Makefile behavior. Integration tests run one CPU training
+metrics and Makefile dispatch. Integration tests run one CPU training
 batch, resume, evaluate, infer and render with temporary fixture data. The CUDA
 test performs a KPConvX forward pass, backward pass, optimizer update and final
 AG-GFM inference.

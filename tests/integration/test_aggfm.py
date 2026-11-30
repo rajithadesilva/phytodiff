@@ -52,10 +52,13 @@ class AGGFMIntegrationTests(unittest.TestCase):
                 # Embedded complete Stage 1 state must suffice after removing its source.
                 Path(cfg.model.encoder.checkpoint).unlink()
                 report = evaluate(last, root / "test.json", dataset="tomatowur", views=["side"], steps=1)
+                self.assertEqual(report["schema"], "aggfm-evaluation")
                 self.assertEqual(report["sample_count"], 1)
                 self.assertEqual(report["overall"]["tree_validity"], 1.)
                 result = run(last, data_root / "plant_000003/side.npz", root / "prediction", view="side", steps=1)
                 self.assertGreaterEqual(result["predicted_count"], 1)
+                self.assertEqual(result["schema"], "aggfm-stage2-prediction")
+                self.assertEqual(np.asarray(result["observed_seeds"]).shape, (16, 3))
                 self.assertTrue((root / "prediction/graph.json").is_file())
                 progress = io.StringIO()
                 with redirect_stdout(progress):
@@ -74,6 +77,7 @@ class AGGFMIntegrationTests(unittest.TestCase):
                         self.assertEqual(graph.plant_id, plant)
                         self.assertEqual(graph.source["view"], view)
                         with np.load(trajectory_path) as trajectory:
+                            self.assertEqual(set(trajectory.files), {"times", "states", "active_slots"})
                             np.testing.assert_allclose(trajectory["times"], [0., 0.5, 1.])
                             self.assertEqual(trajectory["states"].shape, (3, 16, 4))
                             self.assertTrue(np.isfinite(trajectory["states"]).all())

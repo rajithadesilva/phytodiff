@@ -55,6 +55,8 @@ def load_config(
     stage_path = root / "configs" / stage_relative
     if stage_path.exists():
         cfg = OmegaConf.merge(cfg, OmegaConf.load(stage_path))
+    if stage == "aggfm":
+        OmegaConf.set_struct(cfg.model.aggfm, True)
     requested = known.config or config_path
     if requested:
         selected_path = Path(requested)
@@ -98,12 +100,8 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
             raise ValueError("DiffTS max_points must be at least two")
     if stage == "aggfm":
         settings = cfg.model.aggfm
-        if int(settings.architecture_version) != 1:
-            raise ValueError("unsupported AG-GFM architecture version")
-        if int(settings.observed_seeds) < 0 or int(settings.latent_seeds) < 0:
-            raise ValueError("AG-GFM seed counts must be nonnegative")
-        if not 1 <= int(settings.observed_seeds) + int(settings.latent_seeds) <= int(cfg.data.max_nodes):
-            raise ValueError("AG-GFM seed counts must sum to 1..data.max_nodes")
+        if not 1 <= int(settings.observed_seeds) <= int(cfg.data.max_nodes):
+            raise ValueError("AG-GFM observed_seeds must be in 1..data.max_nodes")
         for key in ("hidden_dim", "heads", "blocks", "max_points", "memory_points", "graph_neighbors"):
             if int(settings[key]) < 1:
                 raise ValueError(f"AG-GFM {key} must be positive")
@@ -111,8 +109,10 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
             raise ValueError("AG-GFM hidden_dim must be divisible by heads")
         if float(settings.xyz_scale_m) <= 0 or float(settings.existence_scale) <= 0:
             raise ValueError("AG-GFM channel scales must be positive")
-        if not 0 <= float(settings.dropout) < 1 or float(settings.latent_noise_m) < 0 or float(settings.min_seed_distance_m) < 0:
-            raise ValueError("invalid AG-GFM dropout/noise")
+        if not 0 <= float(settings.dropout) < 1:
+            raise ValueError("AG-GFM dropout must be in [0, 1)")
+        if float(settings.min_seed_distance_m) < 0:
+            raise ValueError("AG-GFM min_seed_distance_m must be nonnegative")
         if int(cfg.model.encoder.num_semantic_classes) != 5:
             raise ValueError("AG-GFM anatomical mapping requires the five Stage 1 semantic classes")
         if float(settings.active_logit) <= 0 or float(settings.inactive_logit) >= 0:

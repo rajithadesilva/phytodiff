@@ -17,7 +17,6 @@ def tiny_config(*overrides):
         "fruit.enabled=false", "data.max_nodes=16", "model.encoder.name=pointnext",
         "model.encoder.output_dim=16", "model.encoder.global_dim=24",
         "model.aggfm.hidden_dim=32", "model.aggfm.heads=4", "model.aggfm.blocks=2",
-        "model.aggfm.observed_seeds=12", "model.aggfm.latent_seeds=4",
         "model.aggfm.memory_points=12", "model.aggfm.max_points=32",
         "model.aggfm.dropout=0.0", "inference.flow_steps=2", *overrides,
     ])

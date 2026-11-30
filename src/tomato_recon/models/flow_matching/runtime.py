@@ -16,8 +16,7 @@ from .flow import integrate
 from .model import AGGFMModel
 from .topology import decode
 
-SCHEMA = "aggfm-stage2-v1"
-ARCHITECTURE_VERSION = 1
+SCHEMA = "aggfm-stage2"
 ENCODER_KEYS = ("name", "input_dim", "output_dim", "global_dim", "num_semantic_classes",
                 "grid_size", "shell_sizes", "layer_blocks", "init_channels", "channel_scaling",
                 "radius_scaling", "neighbor_limits", "kernel_radius", "attention_groups")
@@ -32,7 +31,7 @@ def file_hash(path):
 
 
 def create_model(cfg):
-    return AGGFMModel(int(cfg.model.encoder.output_dim), int(cfg.model.encoder.global_dim), cfg.model.aggfm)
+    return AGGFMModel(int(cfg.model.encoder.output_dim), cfg.model.aggfm)
 
 
 def check_preprocessing(compatibility, available):
@@ -90,16 +89,15 @@ def extract_stage1(encoder, data, *, frozen=True):
 
 
 @torch.no_grad()
-def predict(model, encoder, data, cfg, *, seed=None, steps=None, on_step=None):
+def predict(model, encoder, data, cfg, *, steps=None, on_step=None):
     """Only point fields enter conditioning; target fields are never consulted."""
     model.eval()
     encoder.eval()
-    generator = torch.Generator(device=data.xyz.device).manual_seed(int(cfg.seed if seed is None else seed))
     output = extract_stage1(encoder, data.points_only())
-    seeds, memory = model.condition(output, generator=generator)
+    seeds, memory = model.condition(output)
     state, heads = integrate(model, seeds, memory, steps=int(cfg.inference.flow_steps if steps is None else steps),
                               solver=str(cfg.inference.solver), on_step=on_step)
-    prediction = decode(state, heads, seeds, data.plant_id, cfg.inference)
+    prediction = decode(state, heads, data.plant_id, cfg.inference)
     prediction.graph.source.update(dataset=data.dataset, view=data.view,
                                    normalised_to_original=data.metadata.get("normalised_to_original"))
     return prediction, seeds
@@ -119,10 +117,8 @@ def restore_rng(state):
 
 
 def require_schema(payload):
-    if payload.get("schema_version") != SCHEMA or payload.get("stage") != "aggfm":
-        raise ValueError("checkpoint is not AG-GFM v1")
-    if payload.get("architecture_version") != ARCHITECTURE_VERSION:
-        raise ValueError("AG-GFM architecture version mismatch")
+    if payload.get("schema") != SCHEMA or payload.get("stage") != "aggfm":
+        raise ValueError(f"expected AG-GFM checkpoint schema {SCHEMA}")
 
 
 def save_checkpoint(path, model, encoder, optimizer, cfg, epoch, metrics, stage1_hash,
@@ -130,7 +126,7 @@ def save_checkpoint(path, model, encoder, optimizer, cfg, epoch, metrics, stage1
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "schema_version": SCHEMA, "architecture_version": ARCHITECTURE_VERSION, "stage": "aggfm",
+        "schema": SCHEMA, "stage": "aggfm",
         "epoch": epoch, "model_state": model.state_dict(), "stage1_state": encoder.state_dict(),
         "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
         "scheduler_state": scheduler.state_dict() if scheduler is not None else None,

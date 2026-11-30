@@ -92,9 +92,9 @@ or repeatedly choose models using test results.
 
 ## 7. Train both DiffTS Stage 2 variants
 
-The instructions in this section retain the legacy DiffTS workflow. To use the
-separate AG-GFM backend, see [AG-GFM](AGGFM.md). Its Docker Makefile commands support
-individual datasets and arbitrary view combinations:
+This section covers DiffTS training. The AG-GFM Makefile commands support
+individual datasets and arbitrary view combinations. See [AG-GFM](AGGFM.md)
+for configuration and workflow details.
 
 ```bash
 make stage2-train-aggfm STAGE2_DATASET=tomatopgt STAGE2_PCL_TYPES="full side"

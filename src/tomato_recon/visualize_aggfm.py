@@ -15,7 +15,7 @@ from tomato_recon.models.flow_matching.runtime import check_evaluation_compatibi
 
 
 def render(path, data, seeds, prediction, states, frames):
-    """Fixed-scale X-Z panels; colours show seed provenance or existence probability."""
+    """Fixed-scale X-Z panels with flow states coloured by existence probability."""
     panel_size, margin, header = 500, 25, 50
     selected = sorted(set(np.linspace(0, len(states) - 1, frames, dtype=int).tolist()))
     cloud = data.xyz.cpu().numpy()
@@ -31,10 +31,8 @@ def render(path, data, seeds, prediction, states, frames):
         xy[:, 1] = panel_size - xy[:, 1]
         return xy
 
-    observed = seeds.observed.cpu().numpy()
     initial = seeds.state[:, :3].cpu().numpy()
-    panels = [("Observed (orange), latent (blue) seeds", initial, [],
-               [(220, 110, 35) if yes else (40, 110, 210) for yes in observed])]
+    panels = [("Scan-derived seeds", initial, [], [(220, 110, 35)] * len(initial))]
     for index in selected:
         time, state = states[index]
         probability = state[:, 3].sigmoid().numpy()
@@ -119,7 +117,7 @@ def visualize(checkpoint, output, *, split="test", dataset=None, views=None, pro
         print(f"{sample_label} | Saved image {image_path}", flush=True)
         np.savez_compressed(trajectory_path, times=[t for t, _ in states],
                              states=np.stack([z.numpy() for _, z in states]),
-                             observed=seeds.observed.cpu().numpy(), active_slots=prediction.source_slots.cpu().numpy())
+                             active_slots=prediction.source_slots.cpu().numpy())
         print(f"{sample_label} | Saved trajectory {trajectory_path}", flush=True)
         graph_path.write_text(json.dumps(prediction.graph.to_dict(), indent=2) + "\n")
         print(f"{sample_label} | Saved graph {graph_path}", flush=True)

@@ -179,8 +179,8 @@ backend supports them, the selected dataset and views.
 
 | Backend | Approach | Supported workflow |
 | --- | --- | --- |
-| **DiffTS** (`diffts`) | Diffusion over skeleton positions and parent directions, with `points` or `points_stage1` conditioning. | Existing combined-dataset, all-view training; standalone top-down inference. |
-| **AG-GFM** (`aggfm`) | Anatomical observed/latent seeds, structure-aware partial matching, and conditional graph flow over positions and existence. | Individual or combined datasets; any nonempty combination of the three views. |
+| **DiffTS** (`diffts`) | Diffusion over skeleton positions and parent directions, with `points` or `points_stage1` conditioning. | Combined-dataset, all-view training and standalone top-down inference. |
+| **AG-GFM** (`aggfm`) | Anatomical seeds sampled from the input scan, structure-aware partial matching, and conditional graph flow over positions and existence. | Individual or combined datasets; any nonempty combination of the three views. |
 
 Both workflows predict node counts without reading target counts during
 inference. The Stage 1-conditioned models keep Stage 1 frozen by default, with
@@ -199,7 +199,8 @@ make stage2-train-diffts-points
 make stage2-train-diffts-stage1
 ```
 
-To select AG-GFM:
+AG-GFM uses up to 128 scan-derived seeds by default. Select it with
+`STAGE2_MODEL=aggfm`.
 
 ```bash
 make stage2-train STAGE2_MODEL=aggfm
@@ -215,14 +216,10 @@ make stage2-train STAGE2_MODEL=aggfm \
 `STAGE2_ENCODER_CHECKPOINT`, which defaults to that same checkpoint. Set the
 appropriate variable when using a checkpoint from another compatible run.
 
-DiffTS checkpoints remain under `outputs/diffts/points/` and
+DiffTS checkpoints are stored under `outputs/diffts/points/` and
 `outputs/diffts/points_stage1_adapter/`. AG-GFM checkpoints are organised as
-`outputs/aggfm/<dataset>/<view_combination>/`. Each backend retains its own
+`outputs/aggfm/<dataset>/<view_combination>/`. Each backend uses its own
 configuration, checkpoint schema, and compatibility checks.
-
-Run `make stage2-ablate-aggfm-seeds` to train six AG-GFM models in Docker with
-50%, 40%, 30%, 20%, 10%, and 0% latent seeds at a default budget of 128 seeds.
-See the [seed ablation settings and output paths](docs/AGGFM.md#seed-split-ablation).
 
 ### Evaluate, infer, and visualise
 

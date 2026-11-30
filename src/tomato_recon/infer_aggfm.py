@@ -17,11 +17,11 @@ def run(checkpoint, input_path, output, *, view="full", steps=None, seed=None, d
     check_preprocessing({"datasets": {data.dataset: [data.metadata.get("preprocessing_hash")]}},
                          payload["dataset_compatibility"])
     data = sample_points(data, int(cfg.model.aggfm.max_points), int(cfg.seed if seed is None else seed)).to(device)
-    prediction, seeds = predict(model, encoder, data, cfg, steps=steps, seed=seed)
+    prediction, seeds = predict(model, encoder, data, cfg, steps=steps)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     write_point_ply(output / "skeleton.ply", prediction.node_xyz, edges=prediction.edges)
-    result = {"schema_version": "aggfm-stage2-prediction-v1", "stage2_model": "aggfm",
+    result = {"schema": "aggfm-stage2-prediction", "stage2_model": "aggfm",
               "plant_id": data.plant_id, "dataset": data.dataset, "view": data.view,
               "checkpoint": str(checkpoint), "input": str(input_path),
               "predicted_count": prediction.predicted_count,
@@ -29,8 +29,7 @@ def run(checkpoint, input_path, output, *, view="full", steps=None, seed=None, d
               "parent_index": prediction.parent_index.cpu().tolist(),
               "parent_flow": prediction.parent_flow.cpu().tolist(), "edges": prediction.edges.cpu().tolist(),
               "source_slots": prediction.source_slots.cpu().tolist(), "graph": prediction.graph.to_dict(),
-              "observed_seeds": seeds.state[seeds.observed, :3].cpu().tolist(),
-              "latent_seeds": seeds.state[~seeds.observed, :3].cpu().tolist()}
+              "observed_seeds": seeds.state[:, :3].cpu().tolist()}
     (output / "skeleton.json").write_text(json.dumps(result, indent=2) + "\n")
     (output / "graph.json").write_text(json.dumps(result["graph"], indent=2) + "\n")
     return result
@@ -44,7 +43,7 @@ def main(argv=None):
     parser.add_argument("--view", choices=("full", "top_down", "side"), default="full")
     parser.add_argument("--dataset", choices=("combined", "tomatowur", "tomatopgt", "pheno4d"))
     parser.add_argument("--steps", type=int)
-    parser.add_argument("--seed", type=int)
+    parser.add_argument("--seed", type=int, help="Override the point-cloud subsampling seed.")
     args = parser.parse_args(argv)
     run(args.checkpoint, args.input, args.output, view=args.view, steps=args.steps, seed=args.seed,
         dataset=args.dataset)

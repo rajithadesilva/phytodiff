@@ -21,7 +21,7 @@ def evaluate(checkpoint, output, *, split="test", dataset=None, views=None, proc
     selected_views = tuple(views or cfg.data.pcl_types)
     samples = PointCloudViewDataset(root, split=split, dataset=selection, pcl_types=selected_views)
     report = evaluate_dataset(model, encoder, cfg, samples, steps=steps)
-    report.update(schema_version="aggfm-evaluation-v1", stage2_model="aggfm", split=split,
+    report.update(schema="aggfm-evaluation", stage2_model="aggfm", split=split,
                   matching_threshold_m=0.02, dataset=selection, pcl_types=list(selected_views))
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)

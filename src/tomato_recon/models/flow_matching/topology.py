@@ -51,7 +51,7 @@ def rooted_tree(logits: Tensor, root: int, allowed: Tensor | None = None):
     return parents.to(logits.device), edges.to(logits.device)
 
 
-def decode(state, output, seeds, plant_id, cfg) -> Prediction:
+def decode(state, output, plant_id, cfg) -> Prediction:
     confidence = state[:, 3].sigmoid()
     active = confidence >= float(cfg.existence_threshold)
     if int(active.sum()) < int(cfg.min_nodes):
@@ -78,14 +78,13 @@ def decode(state, output, seeds, plant_id, cfg) -> Prediction:
     # Export Python metadata in bulk; scalar reads inside these loops would
     # otherwise synchronize CUDA once for almost every node/edge field.
     node_values = torch.cat((xyz, confidence[slots, None]), -1).detach().cpu().tolist()
-    node_labels = torch.stack((organ, role, seeds.observed[slots].long(), slots), -1).cpu().tolist()
+    node_labels = torch.stack((organ, role, slots), -1).cpu().tolist()
     nodes = []
     for i, (values, labels) in enumerate(zip(node_values, node_labels)):
-        organ_id, role_id, observed, source_slot = labels
+        organ_id, role_id, source_slot = labels
         nodes.append(GraphNode(i, values[:3], ORGAN_TYPE_NAMES[organ_id],
                                TOPOLOGY_ROLE_NAMES[0 if i == root else max(1, role_id)],
-                               values[3], "observed" if observed else "inferred_unknown",
-                               source_slot=source_slot))
+                               values[3], "observed", source_slot=source_slot))
     probabilities = logits.softmax(-1)
     edge_pairs = edges.cpu().tolist()
     edge_confidence = probabilities[edges[:, 1], edges[:, 0]].detach().cpu().tolist()

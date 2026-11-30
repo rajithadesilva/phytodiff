@@ -8,15 +8,15 @@ from .transformer import QueryTransformer
 
 
 class AGGFMModel(nn.Module):
-    def __init__(self, point_dim, global_dim, cfg):
+    def __init__(self, point_dim, cfg):
         super().__init__()
         self.cfg = cfg
-        self.seeds = AnatomicalSeeds(point_dim, global_dim, cfg)
+        self.seeds = AnatomicalSeeds(point_dim, cfg)
         self.memory_projection = nn.Linear(point_dim + 3, int(cfg.hidden_dim))
         self.field = QueryTransformer(cfg)
 
-    def condition(self, output, *, generator=None):
-        seeds = self.seeds(output, generator=generator)
+    def condition(self, output):
+        seeds = self.seeds(output)
         xyz, features = output.point_xyz[0], output.point_features[0]
         # Spatial pooling into nearest sampled anchors. All input features contribute.
         indices = diverse_indices(xyz, xyz.new_ones(len(xyz)), int(self.cfg.memory_points))

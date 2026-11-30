@@ -2,12 +2,12 @@
 
 Stage 1 uses dataclasses in `tomato_recon.data.schemas`. DiffTS Stage 2 has its own target-free input and variable-length output contract; disk formats remain versioned JSON/NPZ/PT structures.
 
-AG-GFM adds a separate `AGGFMInput` adapter and `Prediction` output. Its continuous
-state is `[slots,4]` (XYZ metres and an existence logit); its output exposes
+AG-GFM uses an `AGGFMInput` adapter and `Prediction` output. Its continuous
+state is `[slots,4]` (XYZ metres and an existence logit). Its output exposes
 `node_xyz`, `parent_flow`, `parent_index`, `edges`, source slots and a validated
-`PlantGraph`. Checkpoints use `aggfm-stage2-v1` with architecture version 1 and
-embed the complete Stage 1 encoder including all prediction heads. No legacy
-DiffTS schema changes. See [AG-GFM contracts and configuration](AGGFM.md).
+`PlantGraph`. Checkpoints embed the complete Stage 1 encoder including all
+prediction heads. Standalone prediction JSON includes the input-derived seed
+positions in `observed_seeds`. See [AG-GFM contracts and configuration](AGGFM.md).
 
 ## `PlantSample`
 
@@ -45,12 +45,9 @@ JSON schema 1.0 records Z-up/metres, one root, typed/role/visibility/confidence 
 
 ## Checkpoints
 
-The `points` checkpoint retains schema `diffts-stage2-v1`. The new
-`points_stage1` adapter checkpoint uses `diffts-stage2-v2` and embeds the
-backbone weights, its source checkpoint hash, and the freeze setting. Both
-store the variant, resolved config, maximum count, all training views, dataset
-compatibility signature, source commit, and metrics. Loading rejects variant,
-node-limit, dataset, and architecture mismatches. Existing `points_stage1`
-v1 checkpoints cannot resume the adapter architecture. The variants use
-separate checkpoint directories. Stages 3–5 await integration
-with this variable-length contract.
+DiffTS stores `points` and `points_stage1` checkpoints in separate directories.
+Both store the variant, resolved config, maximum count, training views, dataset
+compatibility signature, source commit, and metrics. The `points_stage1`
+checkpoint also embeds the backbone weights, source checkpoint hash, and freeze
+setting. Loading checks that the variant, node limit, dataset, and architecture
+match. Stages 3–5 await integration with this variable-length contract.

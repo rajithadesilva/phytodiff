@@ -9,10 +9,11 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from omegaconf import OmegaConf
+from omegaconf.errors import ConfigKeyError
 import torch
 
 from tests.fixtures.aggfm import save_stage1, tiny_config, write_dataset
-from tomato_recon.config import repository_root
+from tomato_recon.config import load_config, repository_root
 from tomato_recon.data.aggfm import from_sample, load_input
 from tomato_recon.data.processed import PointCloudViewDataset, make_tiny_sample
 from tomato_recon.evaluation.aggfm import metrics
@@ -58,14 +59,15 @@ class AGGFMTests(unittest.TestCase):
         self.assertEqual(seeds.state.shape, (16, 4))
         self.assertEqual(seeds.features.shape, (16, 32))
         self.assertEqual(memory.shape, (12, 32))
-        self.assertEqual(int(seeds.observed.sum()), 12)
         shifted = self.data.xyz + 0.03
-        self.assertLess(float(torch.cdist(seeds.state[:12, :3], shifted).min(-1).values.max()), 1e-5)
-        indices = diverse_indices(shifted, shifted.new_ones(len(shifted)), 12)
-        self.assertEqual(len(indices.unique()), 12)
+        priority = output.skeleton_logits[0, :, 0].sigmoid() + output.junction_logits[0, :, 0].sigmoid()
+        indices = diverse_indices(shifted, priority, 16, self.cfg.model.aggfm.min_seed_distance_m)
+        self.assertEqual(len(indices.unique()), 16)
+        torch.testing.assert_close(seeds.state[:, :3], shifted[indices])
+        torch.testing.assert_close(seeds.state[:, 3], output.skeleton_logits[0, indices, 0].clamp(-3, 3))
         self.assertEqual(len(diverse_indices(torch.ones(5, 3), torch.ones(5), 5)), 1)
-        seeds.state.sum().backward()
-        self.assertGreater(float(self.model.seeds.latent_xyz.weight.grad.abs().sum()), 0)
+        seeds.features.square().mean().backward()
+        self.assertGreater(float(self.model.seeds.feature_projection.weight.grad.abs().sum()), 0)
 
     def test_frozen_and_finetuned_complete_stage1_outputs(self):
         output = extract_stage1(self.encoder, self.data)
@@ -78,7 +80,7 @@ class AGGFMTests(unittest.TestCase):
         self.assertIsNotNone(self.encoder.offset_head[0].weight.grad)
 
     def test_complete_stage1_checkpoint_and_compatibility(self):
-        compatibility = {"datasets": {"tomatowur": ["v1"]}}
+        compatibility = {"datasets": {"tomatowur": ["test-preprocessing"]}}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "encoder.ckpt"
             self.cfg.model.encoder.checkpoint = str(path)
@@ -103,8 +105,7 @@ class AGGFMTests(unittest.TestCase):
         seeds, _ = self.condition()
         for n, m in ((3, 9), (16, 4), (1, 1)):
             limited = replace(seeds, state=seeds.state[:n], features=seeds.features[:n],
-                              organ_logits=seeds.organ_logits[:n], structure=seeds.structure[:n],
-                              observed=seeds.observed[:n])
+                              organ_logits=seeds.organ_logits[:n], structure=seeds.structure[:n])
             target = replace(self.data, target_xyz=self.data.target_xyz[:m],
                              target_parent=self.data.target_parent[:m],
                              organ_type=self.data.organ_type[:m], topology_role=self.data.topology_role[:m])
@@ -183,14 +184,19 @@ class AGGFMTests(unittest.TestCase):
         self.assertEqual(len(prediction.edges), prediction.predicted_count - 1)
         self.assertIn("structure", match)
 
-    def test_seed_extremes_and_single_slot(self):
-        for observed, latent in ((16, 0), (0, 16), (0, 1)):
-            cfg = tiny_config(f"model.aggfm.observed_seeds={observed}", f"model.aggfm.latent_seeds={latent}")
+    def test_seed_budget_is_capped_by_distinct_input_points(self):
+        for budget, expected in ((16, 16), (8, 8), (1, 1)):
+            cfg = tiny_config(f"model.aggfm.observed_seeds={budget}")
             model = create_model(cfg)
             prediction, seeds = predict(model, self.encoder, self.data.points_only(), cfg)
-            self.assertEqual(len(seeds.state), observed + latent)
+            self.assertEqual(len(seeds.state), expected)
             self.assertTrue(torch.isfinite(prediction.node_xyz).all())
             prediction.graph.validate()
+        output = extract_stage1(self.encoder, self.data)
+        output.point_xyz[:] = 0
+        output.centreline_offset[:] = 0
+        seeds, _ = self.model.condition(output)
+        self.assertEqual(len(seeds.state), 1)
 
     def test_ode_solvers_integrate_constant_velocity(self):
         seeds, memory = self.condition()
@@ -271,8 +277,9 @@ class AGGFMTests(unittest.TestCase):
         state[:, 3] = -10
         state[:3, 3] = 10
         self.cfg.inference.max_edge_length_m = 1e-9
-        prediction = decode(state, output, seeds, "test", self.cfg.inference)
+        prediction = decode(state, output, "test", self.cfg.inference)
         self.assertEqual(prediction.source_slots.tolist(), [0, 1, 2])
+        self.assertTrue(all(node.visibility == "observed" for node in prediction.graph.nodes))
         self.assertTrue(prediction.graph.postprocessing[0]["edge_length_constraint_relaxed"])
         prediction.graph.validate()
 
@@ -302,7 +309,7 @@ class AGGFMTests(unittest.TestCase):
         seeds, memory = self.condition()
         training_loss(self.model, seeds, memory, self.data, self.cfg.model.aggfm)[0]["loss"].backward()
         optimizer.step()
-        compatibility = {"signature": "v1", "datasets": {"tomatowur": ["v1"]}}
+        compatibility = {"signature": "test-dataset", "datasets": {"tomatowur": ["test-preprocessing"]}}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "last.ckpt"
             save_checkpoint(path, self.model, self.encoder, optimizer, self.cfg, 2, {}, "a" * 64,
@@ -316,9 +323,14 @@ class AGGFMTests(unittest.TestCase):
             torch.testing.assert_close(torch.rand(4), expected)
             torch.testing.assert_close(original, self.model.field.velocity.weight)
             self.assertEqual(checkpoint["epoch"], 2)
+            self.assertEqual(checkpoint["schema"], "aggfm-stage2")
             self.assertTrue(optimizer.state)
+            with self.assertRaisesRegex(ValueError, "checkpoint schema"):
+                load_checkpoint(path, self.model, self.encoder, self.cfg,
+                                payload={**checkpoint, "schema": "other-checkpoint"})
             with self.assertRaisesRegex(ValueError, "compatibility"):
-                load_checkpoint(path, self.model, self.encoder, self.cfg, compatibility={"signature": "v2"})
+                load_checkpoint(path, self.model, self.encoder, self.cfg,
+                                compatibility={"signature": "different-dataset"})
             with self.assertRaisesRegex(ValueError, "source"):
                 load_checkpoint(path, self.model, self.encoder, self.cfg, stage1_hash="wrong")
             self.cfg.data.pcl_types = ["side"]
@@ -398,13 +410,22 @@ class AGGFMTests(unittest.TestCase):
                                               f"STAGE2_DATASET={source}", "STAGE2_PCL_TYPES=side"], cwd=root, text=True)
             self.assertIn(f"data.dataset={source}", result)
             self.assertIn("data.pcl_types=[side]", result)
+            self.assertIn("data.max_nodes=128", result)
             self.assertIn("docker compose", result)
 
+    def test_seed_budget_defaults_to_configured_capacity(self):
+        cfg, _ = load_config("aggfm", ["fruit.enabled=false"])
+        self.assertEqual(cfg.model.aggfm.observed_seeds, 128)
+        self.assertEqual(tiny_config("data.max_nodes=8").model.aggfm.observed_seeds, 8)
+
     def test_invalid_configuration(self):
-        for override in ("model.aggfm.observed_seeds=256", "model.aggfm.hidden_dim=31",
-                         "model.aggfm.latent_noise_m=-1", "inference.flow_steps=0", "data.pcl_types=[]"):
+        for override in ("model.aggfm.observed_seeds=256", "model.aggfm.observed_seeds=0",
+                         "model.aggfm.hidden_dim=31", "model.aggfm.min_seed_distance_m=-1",
+                         "inference.flow_steps=0", "data.pcl_types=[]"):
             with self.assertRaises(ValueError):
                 tiny_config(override)
+        with self.assertRaises(ConfigKeyError):
+            tiny_config("model.aggfm.unknown_setting=1")
 
     def test_selected_dispatch_preserves_legacy_view_fanout_and_split_checks(self):
         from tomato_recon.stage2 import main

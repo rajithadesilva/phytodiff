@@ -58,7 +58,7 @@ STAGE2_FREEZE_STAGE1 ?= true
 STAGE2_STAGE1_LR ?= 0.00001
 STAGE2_EPOCHS ?= 200
 STAGE2_MAX_POINTS ?= 8192
-STAGE2_MAX_NODES ?= 256
+STAGE2_MAX_NODES ?= 128
 STAGE2_BATCH_SIZE ?= 16
 STAGE2_LEARNING_RATE ?= 0.0001
 STAGE2_FLOW_STEPS ?= 20
@@ -87,15 +87,6 @@ comma := ,
 STAGE2_VIEW_KEY = $(subst $(space),_,$(strip $(STAGE2_PCL_TYPES)))
 STAGE2_VIEW_ARRAY = [$(subst $(space),$(comma),$(strip $(STAGE2_PCL_TYPES)))]
 STAGE2_AGGFM_OUTPUT ?= outputs/aggfm/$(STAGE2_DATASET)/$(STAGE2_VIEW_KEY)
-STAGE2_AGGFM_ABLATION_OUTPUT ?= $(STAGE2_AGGFM_OUTPUT)/seed_ablation
-STAGE2_AGGFM_TRAIN = $(STAGE2_RUN) -m tomato_recon.stage2 train --model aggfm \
-	--config $(STAGE2_AGGFM_CONFIG) \
-	data.dataset=$(STAGE2_DATASET) 'data.pcl_types=$(STAGE2_VIEW_ARRAY)' \
-	data.processed_root=$(STAGE2_PROCESSED_ROOT) model.encoder.checkpoint=$(STAGE2_ENCODER_CHECKPOINT) \
-	model.aggfm.max_points=$(STAGE2_MAX_POINTS) \
-	trainer.freeze_stage1=$(STAGE2_FREEZE_STAGE1) trainer.stage1_learning_rate=$(STAGE2_STAGE1_LR) \
-	trainer.max_epochs=$(STAGE2_EPOCHS) trainer.batch_size=$(STAGE2_BATCH_SIZE) \
-	trainer.learning_rate=$(STAGE2_LEARNING_RATE) inference.flow_steps=$(STAGE2_FLOW_STEPS)
 
 # Selected-model evaluation, standalone inference and visualisation.
 STAGE2_SELECTED_OUTPUT ?= $(if $(filter aggfm,$(STAGE2_MODEL)),$(STAGE2_AGGFM_OUTPUT),$(if $(filter points_stage1,$(STAGE2_VIS_VARIANT)),$(STAGE2_STAGE1_OUTPUT),$(STAGE2_OUTPUT_ROOT)/$(STAGE2_VIS_VARIANT)))
@@ -116,7 +107,7 @@ STAGE2_SELECTED_VIS_COUNT ?= 1
 .PHONY: stage1-prepare-models stage1-train stage1-visualize-test
 .PHONY: stage1-compare-backbones stage1-compare-views stage1-compare-datasets
 .PHONY: stage2-train stage2-train-diffts stage2-train-diffts-points
-.PHONY: stage2-train-diffts-stage1 stage2-train-aggfm stage2-ablate-aggfm-seeds
+.PHONY: stage2-train-diffts-stage1 stage2-train-aggfm
 .PHONY: stage2-evaluate stage2-infer stage2-visualize stage2-visualize-diffts-test
 .PHONY: check-tests check-smoke-diffts check-smoke-aggfm
 .PHONY: check-tests-local check-smoke-diffts-local data-prepare-tomatowur-local
@@ -232,29 +223,16 @@ stage2-train-diffts-stage1: ## Train DiffTS conditioned on the Stage 1 encoder.
 		output.dir=$(STAGE2_STAGE1_OUTPUT) $(STAGE2_STAGE1_RESUME)
 
 stage2-train-aggfm: ## Train AG-GFM on the selected dataset and views.
-	$(STAGE2_AGGFM_TRAIN) data.max_nodes=$(STAGE2_MAX_NODES) \
+	$(STAGE2_RUN) -m tomato_recon.stage2 train --model aggfm \
+		--config $(STAGE2_AGGFM_CONFIG) \
+		data.dataset=$(STAGE2_DATASET) 'data.pcl_types=$(STAGE2_VIEW_ARRAY)' \
+		data.processed_root=$(STAGE2_PROCESSED_ROOT) data.max_nodes=$(STAGE2_MAX_NODES) \
+		model.encoder.checkpoint=$(STAGE2_ENCODER_CHECKPOINT) \
+		model.aggfm.max_points=$(STAGE2_MAX_POINTS) \
+		trainer.freeze_stage1=$(STAGE2_FREEZE_STAGE1) trainer.stage1_learning_rate=$(STAGE2_STAGE1_LR) \
+		trainer.max_epochs=$(STAGE2_EPOCHS) trainer.batch_size=$(STAGE2_BATCH_SIZE) \
+		trainer.learning_rate=$(STAGE2_LEARNING_RATE) inference.flow_steps=$(STAGE2_FLOW_STEPS) \
 		output.dir=$(STAGE2_AGGFM_OUTPUT) $(if $(STAGE2_RESUME),--resume $(STAGE2_RESUME),) $(STAGE2_AGGFM_OVERRIDES)
-
-stage2-ablate-aggfm-seeds: STAGE2_MAX_NODES = 128
-stage2-ablate-aggfm-seeds: ## Train six AG-GFM splits from 50% to 0% latent seeds.
-	@set -e; \
-	if [ -n "$(strip $(STAGE2_RESUME))" ]; then \
-		printf '%s\n' 'Resume an individual split with stage2-train-aggfm.' >&2; exit 2; \
-	fi; \
-	total='$(STAGE2_MAX_NODES)'; \
-	case "$$total" in ''|0*|1|*[!0-9]*) \
-		printf '%s\n' 'STAGE2_MAX_NODES must be an integer greater than one.' >&2; exit 2;; \
-	esac; \
-	for percent in 50 40 30 20 10 0; do \
-		latent=$$(( (total * percent + 50) / 100 )); \
-		observed=$$(( total - latent )); \
-		output="$(STAGE2_AGGFM_ABLATION_OUTPUT)/latent_$${percent}pct"; \
-		printf 'AG-GFM seed ablation: %s%% latent (%s observed, %s latent) -> %s\n' \
-			"$$percent" "$$observed" "$$latent" "$$output"; \
-		$(STAGE2_AGGFM_TRAIN) $(STAGE2_AGGFM_OVERRIDES) \
-			"data.max_nodes=$$total" "model.aggfm.observed_seeds=$$observed" \
-			"model.aggfm.latent_seeds=$$latent" "output.dir=$$output"; \
-	done
 
 stage2-evaluate: ## Evaluate the selected model/checkpoint on val or test.
 	$(STAGE2_RUN) -m tomato_recon.stage2 evaluate --model $(STAGE2_MODEL) \
