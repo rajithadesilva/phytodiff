@@ -13,8 +13,8 @@ The commands below use the Docker training service.
    semantic, skeleton, centreline-offset and junction heads, runs on the actual
    input points. Seed generation shifts those points by their predicted centreline
    offsets and uses confidence-weighted farthest sampling with a minimum spacing.
-   The default budget is 128 seeds. Short or closely spaced input clouds can
-   produce fewer candidates. Learned organ probabilities can embed anatomical classes.
+   The seed budget defaults to `data.max_nodes` (256). Short or closely spaced input
+   clouds can produce fewer candidates. Learned organ probabilities can embed anatomical classes.
 2. **Structure-aware partial transport.** A SciPy Hungarian solver matches slots
    to unpadded full GT nodes. Costs combine Euclidean distance divided by
    `xyz_scale_m`, negative log organ probability, and L1 structural distance.
@@ -41,7 +41,7 @@ endpoints use GT XYZ and logit +3; unmatched endpoints retain the initial,
 detached XYZ and use logit -3. Thus inactive coordinate targets remain defined.
 XYZ velocity is divided by 0.1 metres and existence velocity by 6 before MSE.
 
-The primary objective is
+The base objective is
 `w_flow L_flow + w_exist L_exist + w_parent L_parent + w_role L_role + w_geom L_geom`.
 Existence BCE uses the one-step endpoint estimate `Z_t+(1-t)V`. Parent CE uses
 the matched GT parent only when both child and parent were matched; root,
@@ -53,6 +53,40 @@ assignments. Unknown organ labels are excluded from semantic costs and CE.
 Padded nodes and unmatched slots do not enter parent, role or geometry losses.
 Loss weights are `1.0 / 0.2 / 0.2 / 0.1 / 0.5` by default; auxiliary weights live
 under `model.aggfm.loss.structure` and `.organ`.
+
+### Geometry regularisation
+
+The full objective adds `λ_vector L_vector + λ_curvature L_curvature` to the
+base objective. Both losses use the XYZ coordinates `p` of the one-step endpoint
+estimate `Z_t + (1-t)V`. They use the existing Hungarian matches to look up the
+predicted candidates for nodes in the annotated GT parent hierarchy. Gradients
+flow through the endpoint estimate to the velocity network. Tree decoding runs
+at inference.
+
+- **Edge-vector consistency.** For each matched GT parent–child edge `(i, j)`,
+  predict `d_pred = p_j - p_i` and compare with `d_gt = g_j - g_i`. The loss is the
+  mean of `||(d_pred - d_gt) / s||²`. The detached scale `s` is the median length
+  of the full GT skeleton's valid edges, including unmatched edges, with a lower
+  bound of `10⁻⁶ m`. This term supervises edge length and direction together.
+- **Curvature consistency.** For each consecutive GT triplet `(i, j, k)` with
+  three matches, compare the turning cosine of `p_j - p_i` and `p_k - p_j`
+  with the corresponding GT cosine. The loss is the mean absolute difference.
+  Each cosine is `dot(d1, d2) / (||d1|| ||d2|| + ε)` with `ε = 10⁻¹² m²`. The
+  centre must have exactly one child in the full GT hierarchy, so turns are
+  compared along a single branch and retain the annotated curvature. Collapsed
+  predicted edges participate with a turning cosine of zero.
+
+Both losses exclude invalid GT edges and GT edges of length `10⁻⁶ m` or less.
+Empty matched sets contribute differentiable zeros. In `metrics.json`,
+`edge_vector` and `curvature` are the raw losses and `weighted_edge_vector` and
+`weighted_curvature` are their contributions to the total. `matched_edge_count`
+and `matched_triplet_count` count eligible GT edges and triplets with all nodes
+matched. The corresponding `matched_edge_coverage` and `matched_triplet_coverage`
+divide those counts by all eligible edges and triplets in the full GT skeleton,
+returning zero when the denominator is empty. The trainer averages these values
+over the plants in each epoch.
+
+### Inference
 
 At inference, Euler or Heun integrates from 0 to 1 (20 Heun steps by default).
 Existence selects nodes, with a configurable minimum count of one if none cross
@@ -159,9 +193,20 @@ make stage2-train-aggfm STAGE2_FREEZE_STAGE1=false \
   STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_finetuned
 ```
 
-The seed budget defaults to 128, capped by `data.max_nodes` (`STAGE2_MAX_NODES`
-in Make). The node cap defaults to 256. Set `model.aggfm.observed_seeds` to a
+The seed budget follows `data.max_nodes` (`STAGE2_MAX_NODES` in Make), which
+defaults to 256. Set `model.aggfm.observed_seeds` to a
 positive value up to the node cap to choose a different seed budget.
+
+The nonnegative weights `model.aggfm.loss.edge_vector` and
+`model.aggfm.loss.curvature` default to `0.0` and can be enabled independently.
+For example, to train with both terms:
+
+```bash
+make stage2-train STAGE2_MODEL=aggfm \
+  STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_geometry \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.loss.edge_vector=0.1 model.aggfm.loss.curvature=0.1"
+```
+
 For a direct Docker entry point:
 
 ```bash
@@ -194,7 +239,25 @@ checkpoint API accepts optional gradient scaler state.
 Resume rejects model, loss/matching configuration, dataset/view, preprocessing,
 split membership, seed, freeze/batch/LR and validation sampling incompatibility.
 Epoch limits and output paths may change. Resume and inference use the embedded
-Stage 1 weights.
+Stage 1 weights. Missing geometry weights in older observed-only checkpoints
+are read as `0.0`. Set `model.aggfm.observed_seeds` explicitly if the checkpoint
+used a different budget from the current default, such as 128 with a node cap of
+256. Legacy latent-seed checkpoints are rejected by the checkpoint schema check.
+
+Use `--warm-start PATH` to fine-tune a compatible checkpoint with new loss weights
+or learning rates. This loads AG-GFM and embedded Stage 1 weights and starts at
+epoch zero with a fresh optimizer, scheduler, RNG and validation tracking. It
+checks the model architecture, matching configuration, seed budget, dataset,
+ordered views, preprocessing and split membership. Choose a separate output
+directory without existing checkpoints. `--warm-start` and `--resume` are mutually
+exclusive.
+
+```bash
+make stage2-train STAGE2_MODEL=aggfm \
+  STAGE2_LEARNING_RATE=0.00002 \
+  STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_geometry_finetuned \
+  STAGE2_AGGFM_OVERRIDES="--warm-start path/to/observed-only/best.ckpt model.aggfm.loss.edge_vector=0.1 model.aggfm.loss.curvature=0.1"
+```
 
 ## Evaluation, inference and visualisation
 
@@ -293,6 +356,11 @@ outputs/aggfm/<dataset>/<view_combination>/
   approximations rather than GT-assisted inference.
 - Training uses the full skeleton annotations from the cache. Matching metrics
   report uncovered targets when candidates are insufficient or rejected.
+- The new terms supervise relative geometry only where Hungarian matches cover
+  the required nodes. They are translation invariant, so absolute placement is
+  supervised by the base objective. A turning cosine captures the magnitude of
+  a bend but cannot distinguish its plane or handedness. Validation and
+  evaluation use sampled-skeleton Chamfer on reconstructed graphs.
 - Exported nodes inherit `observed` visibility from their scan-derived seeds.
   Cached evaluation labels describe visibility in the full scan.
 - AG-GFM exports Stage 2 skeletons and graphs. Integration with Stages 3–5 is
@@ -307,7 +375,9 @@ The synthetic nine-node branching fixture covers complete Stage 1 head loading,
 seed differentiation, dummy assignments, structural-cost effects, flow/existence
 targets, parent masking, directed optimal trees, all dataset/view combinations,
 split isolation, checkpoint/RNG resume, target-free inference, geometry/topology
-metrics and Makefile dispatch. Integration tests run one CPU training
+metrics and Makefile dispatch. Geometry unit tests cover vector and curvature
+consistency, partial matches, junctions, collapse and endpoint gradients.
+Integration tests run one CPU training
 batch, resume, evaluate, infer and render with temporary fixture data. The CUDA
 test performs a KPConvX forward pass, backward pass, optimizer update and final
 AG-GFM inference.
@@ -315,7 +385,7 @@ AG-GFM inference.
 ```bash
 docker compose -f docker/docker-compose.yml run --rm \
   -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 train \
-  python -m pytest tests/unit/test_aggfm.py tests/integration/test_aggfm.py -q
+  python -m pytest tests/unit/test_aggfm.py tests/unit/test_aggfm_geometry.py tests/integration/test_aggfm.py -q
 
 docker compose -f docker/docker-compose.yml run --rm train \
   python -m pytest tests/integration/test_aggfm.py -k cuda -q

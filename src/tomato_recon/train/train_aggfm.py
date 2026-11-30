@@ -47,6 +47,15 @@ def check_split_isolation(train, val):
 
 def main(argv=None):
     cfg, known = load_config("aggfm", argv)
+    output = Path(str(cfg.output.dir))
+    if output == Path(f"outputs/aggfm/{cfg.data.dataset}"):
+        output = output / "_".join(cfg.data.pcl_types)
+        cfg.output.dir = str(output)
+    if not known.resume and any((output / name).exists() for name in ("last.ckpt", "best.ckpt")):
+        raise FileExistsError(f"{output} contains checkpoints; use --resume or a new output.dir")
+    if known.warm_start and Path(known.warm_start).resolve().parent == output.resolve():
+        raise FileExistsError(f"warm-start requires a new output.dir outside {output}")
+
     seed_everything(int(cfg.seed), bool(cfg.trainer.deterministic))
     device = select_device(cfg)
     train = make_dataset(cfg, "train")
@@ -55,10 +64,11 @@ def main(argv=None):
     loader = DataLoader(train, batch_size=int(cfg.trainer.batch_size), shuffle=True,
                         num_workers=int(cfg.trainer.num_workers), collate_fn=list)
     compatibility = dataset_compatibility(cfg.data.processed_root, str(cfg.data.dataset))
-    resume = torch.load(known.resume, map_location="cpu", weights_only=False) if known.resume else None
-    if resume is not None:
-        require_schema(resume)
-    encoder, stage1_hash = create_stage1(cfg, device, compatibility=compatibility, source=resume is None)
+    checkpoint_path = known.resume or known.warm_start
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False) if checkpoint_path else None
+    if checkpoint is not None:
+        require_schema(checkpoint)
+    encoder, stage1_hash = create_stage1(cfg, device, compatibility=compatibility, source=checkpoint is None)
     model = create_model(cfg).to(device)
     frozen = bool(cfg.trainer.freeze_stage1)
     encoder.requires_grad_(not frozen)
@@ -66,20 +76,18 @@ def main(argv=None):
               {"params": encoder.parameters(), "lr": float(cfg.trainer.stage1_learning_rate)}]
     optimizer = torch.optim.AdamW(groups, weight_decay=float(cfg.trainer.weight_decay))
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=10, factor=0.5)
-    output = Path(str(cfg.output.dir))
-    if output == Path(f"outputs/aggfm/{cfg.data.dataset}"):
-        output = output / "_".join(cfg.data.pcl_types)
-        cfg.output.dir = str(output)
-    if not known.resume and any((output / name).exists() for name in ("last.ckpt", "best.ckpt")):
-        raise FileExistsError(f"{output} contains checkpoints; use --resume or a new output.dir")
     start, best, stale = 0, float("inf"), 0
-    if resume is not None:
-        load_checkpoint(known.resume, model, encoder, cfg, compatibility=compatibility,
-                         optimizer=optimizer, scheduler=scheduler, resume=True, payload=resume)
-        if resume["dataset_compatibility"].get("split_signature") != compatibility["split_signature"]:
-            raise ValueError("AG-GFM resume split assignment mismatch")
-        start, best = int(resume["epoch"]) + 1, float(resume["metrics"]["best_val_skeleton_chamfer_m"])
-        stale, stage1_hash = int(resume.get("stale", 0)), resume["stage1_checkpoint_sha256"]
+    if checkpoint is not None:
+        load_checkpoint(checkpoint_path, model, encoder, cfg, compatibility=compatibility,
+                        optimizer=optimizer, scheduler=scheduler, resume=bool(known.resume),
+                        warm_start=bool(known.warm_start), payload=checkpoint)
+        stage1_hash = checkpoint["stage1_checkpoint_sha256"]
+        if known.resume:
+            start = int(checkpoint["epoch"]) + 1
+            best = float(checkpoint["metrics"]["best_val_skeleton_chamfer_m"])
+            stale = int(checkpoint.get("stale", 0))
+        else:
+            cfg.model.encoder.checkpoint = checkpoint["stage1_checkpoint"]
     save_resolved_config(cfg, output)
     epochs = start + 1 if cfg.trainer.fast_dev_run else int(cfg.trainer.max_epochs)
     for epoch in range(start, epochs):

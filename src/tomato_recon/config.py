@@ -31,11 +31,14 @@ def repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _parse_cli(argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str]]:
+def _parse_cli(stage: str, argv: Sequence[str] | None) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config-name")
     parser.add_argument("--config")
-    parser.add_argument("--resume")
+    checkpoint = parser.add_mutually_exclusive_group()
+    checkpoint.add_argument("--resume")
+    if stage == "aggfm":
+        checkpoint.add_argument("--warm-start", metavar="PATH")
     parser.add_argument("--help", action="store_true")
     return parser.parse_known_args(argv)
 
@@ -46,7 +49,7 @@ def load_config(
     *,
     config_path: str | Path | None = None,
 ) -> tuple[DictConfig, argparse.Namespace]:
-    known, overrides = _parse_cli(argv)
+    known, overrides = _parse_cli(stage, argv)
     root = repository_root()
     base = OmegaConf.load(root / "configs/config.yaml")
     data = OmegaConf.load(root / "configs/data/combined.yaml")
@@ -101,7 +104,7 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
     if stage == "aggfm":
         settings = cfg.model.aggfm
         if settings.observed_seeds is None:
-            settings.observed_seeds = min(128, int(cfg.data.max_nodes))
+            settings.observed_seeds = int(cfg.data.max_nodes)
         if not 1 <= int(settings.observed_seeds) <= int(cfg.data.max_nodes):
             raise ValueError("AG-GFM observed_seeds must be in 1..data.max_nodes")
         for key in ("hidden_dim", "heads", "blocks", "max_points", "memory_points", "graph_neighbors"):

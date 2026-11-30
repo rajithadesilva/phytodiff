@@ -121,6 +121,13 @@ def require_schema(payload):
         raise ValueError(f"expected AG-GFM checkpoint schema {SCHEMA}")
 
 
+def _checkpoint_config(payload):
+    cfg = OmegaConf.create(payload["config"])
+    for name in ("edge_vector", "curvature"):
+        cfg.model.aggfm.loss.setdefault(name, 0.0)
+    return cfg
+
+
 def save_checkpoint(path, model, encoder, optimizer, cfg, epoch, metrics, stage1_hash,
                     compatibility, *, scheduler=None, scaler=None, stale=0):
     path = Path(path)
@@ -143,10 +150,13 @@ def save_checkpoint(path, model, encoder, optimizer, cfg, epoch, metrics, stage1
 
 
 def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_hash=None,
-                    optimizer=None, scheduler=None, scaler=None, resume=False, payload=None):
+                    optimizer=None, scheduler=None, scaler=None, resume=False, warm_start=False,
+                    payload=None):
+    if resume and warm_start:
+        raise ValueError("AG-GFM resume and warm-start are mutually exclusive")
     payload = payload if payload is not None else torch.load(path, map_location="cpu", weights_only=False)
     require_schema(payload)
-    saved = OmegaConf.create(payload["config"])
+    saved = _checkpoint_config(payload)
     if payload["dataset"] != str(cfg.data.dataset) or payload["pcl_types"] != list(cfg.data.pcl_types):
         raise ValueError("AG-GFM dataset/view selection mismatch")
     if payload["max_nodes"] != int(cfg.data.max_nodes):
@@ -156,6 +166,9 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
                          for c in (saved, cfg)]
         if section == "model.encoder":
             before, after = [{key: val.get(key) for key in ENCODER_KEYS} for val in (before, after)]
+        elif warm_start:
+            before.pop("loss")
+            after.pop("loss")
         if before != after:
             raise ValueError(f"AG-GFM configuration mismatch: {section}")
     if resume:
@@ -167,14 +180,21 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         for key in ("flow_steps", "solver", "existence_threshold", "min_nodes", "max_edge_length_m"):
             if saved.inference.get(key) != cfg.inference.get(key):
                 raise ValueError(f"AG-GFM resume validation inference mismatch: {key}")
-    if compatibility is not None and payload["dataset_compatibility"]["signature"] != compatibility["signature"]:
-        raise ValueError("AG-GFM dataset compatibility mismatch")
+    if compatibility is not None:
+        available = payload["dataset_compatibility"]
+        if available["signature"] != compatibility["signature"]:
+            raise ValueError("AG-GFM dataset compatibility mismatch")
+        if (resume or warm_start) and available.get("split_signature") != compatibility.get("split_signature"):
+            mode = "warm-start" if warm_start else "resume"
+            raise ValueError(f"AG-GFM {mode} split assignment mismatch")
     if not payload.get("stage1_checkpoint_sha256"):
         raise ValueError("AG-GFM checkpoint missing Stage 1 provenance")
     if stage1_hash is not None and payload["stage1_checkpoint_sha256"] != stage1_hash:
         raise ValueError("AG-GFM Stage 1 source mismatch")
     model.load_state_dict(payload["model_state"])
     encoder.load_state_dict(payload["stage1_state"])
+    if warm_start:
+        return payload
     for component, key in ((optimizer, "optimizer_state"), (scheduler, "scheduler_state"), (scaler, "scaler_state")):
         if component is not None and payload.get(key) is not None:
             component.load_state_dict(payload[key])
@@ -186,7 +206,7 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
 def load_runtime(path, *, device=None):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     require_schema(payload)
-    cfg = OmegaConf.create(payload["config"])
+    cfg = _checkpoint_config(payload)
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model(cfg).to(device)
     encoder, _ = create_stage1(cfg, device, source=False)

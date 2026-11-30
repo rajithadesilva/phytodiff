@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr
 from dataclasses import replace
+import io
 from itertools import combinations
 import json
 from pathlib import Path
@@ -8,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from omegaconf.errors import ConfigKeyError
 import torch
 
@@ -23,13 +25,13 @@ from tomato_recon.models.flow_matching.flow import integrate, interpolate, super
 from tomato_recon.models.flow_matching.losses import parent_targets, training_loss
 from tomato_recon.models.flow_matching.matching import Match, match_slots, target_structure
 from tomato_recon.models.flow_matching.runtime import (
-    create_model, create_stage1, extract_stage1, load_checkpoint, predict, save_checkpoint,
+    create_model, create_stage1, extract_stage1, load_checkpoint, load_runtime, predict, save_checkpoint,
 )
 from tomato_recon.models.flow_matching.seeds import diverse_indices
 from tomato_recon.models.flow_matching.topology import Prediction, decode, rooted_tree
 from tomato_recon.models.flow_matching.transformer import parent_mask, parent_probabilities
 from tomato_recon.models.stage2 import BACKENDS
-from tomato_recon.train.train_aggfm import check_split_isolation, validation_view
+from tomato_recon.train.train_aggfm import check_split_isolation, main as train_aggfm, validation_view
 
 
 class AGGFMTests(unittest.TestCase):
@@ -170,6 +172,34 @@ class AGGFMTests(unittest.TestCase):
             self.assertEqual(float(losses[key]), 0.)
         losses["loss"].backward()
         self.assertTrue(all(torch.isfinite(p.grad).all() for p in self.model.parameters() if p.grad is not None))
+
+    def test_geometry_loss_weights_preserve_original_objective_and_reach_velocity(self):
+        seeds, memory = self.condition()
+        cfg = self.cfg.model.aggfm
+        losses, _ = training_loss(self.model, seeds, memory, self.data, cfg, time=0.4)
+        original_names = ("flow", "exist", "parent", "role", "geom")
+        original = sum(float(cfg.loss[name]) * losses[name] for name in original_names)
+        torch.testing.assert_close(losses["loss"], original, atol=0., rtol=0.)
+        velocity_weight = self.model.field.velocity.weight
+        original_grad, = torch.autograd.grad(original, velocity_weight, retain_graph=True)
+        default_grad, = torch.autograd.grad(losses["loss"], velocity_weight, retain_graph=True)
+        torch.testing.assert_close(default_grad, original_grad, atol=0., rtol=0.)
+        for name in ("edge_vector", "curvature"):
+            self.assertEqual(float(losses[f"weighted_{name}"].detach()), 0.)
+        self.assertGreater(losses["matched_edge_count"], 0)
+        self.assertGreater(losses["matched_triplet_count"], 0)
+
+        for name in ("edge_vector", "curvature"):
+            with self.subTest(loss=name):
+                for key in cfg.loss:
+                    cfg.loss[key] = 0.
+                cfg.loss[name] = 0.25
+                losses, _ = training_loss(self.model, seeds, memory, self.data, cfg, time=0.4)
+                torch.testing.assert_close(losses["loss"], losses[f"weighted_{name}"])
+                torch.testing.assert_close(losses["loss"], 0.25 * losses[name])
+                grad, = torch.autograd.grad(losses["loss"], velocity_weight)
+                self.assertTrue(torch.isfinite(grad).all())
+                self.assertGreater(float(grad.abs().sum()), 0.)
 
     def test_training_update_and_inference_cpu(self):
         seeds, memory = self.condition()
@@ -337,6 +367,83 @@ class AGGFMTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "selection"):
                 load_checkpoint(path, self.model, self.encoder, self.cfg)
 
+    def test_older_observed_only_checkpoint_warm_start_and_strict_resume(self):
+        compatibility = {"signature": "test-dataset", "split_signature": "test-split"}
+        legacy_cfg = tiny_config("data.max_nodes=256", "model.aggfm.observed_seeds=128")
+        load_cfg = tiny_config("data.max_nodes=256", "model.aggfm.observed_seeds=128")
+        with open_dict(legacy_cfg.model.aggfm.loss):
+            del legacy_cfg.model.aggfm.loss["edge_vector"]
+            del legacy_cfg.model.aggfm.loss["curvature"]
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.001)
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer)
+        scheduler.step(0.1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "best.ckpt"
+            save_checkpoint(path, self.model, self.encoder, optimizer, legacy_cfg, 3, {}, "a" * 64,
+                            compatibility, scheduler=scheduler, stale=2)
+            payload = load_checkpoint(path, self.model, self.encoder, load_cfg, resume=True,
+                                      compatibility=compatibility)
+            self.assertNotIn("edge_vector", payload["config"]["model"]["aggfm"]["loss"])
+            _, _, runtime_cfg, _, _ = load_runtime(path, device=torch.device("cpu"))
+            self.assertEqual(runtime_cfg.model.aggfm.loss.edge_vector, 0.)
+            self.assertEqual(runtime_cfg.model.aggfm.loss.curvature, 0.)
+
+            load_cfg.model.aggfm.loss.edge_vector = 0.1
+            load_cfg.model.aggfm.loss.curvature = 0.2
+            with self.assertRaisesRegex(ValueError, "configuration mismatch: model.aggfm"):
+                load_checkpoint(path, self.model, self.encoder, load_cfg, resume=True,
+                                compatibility=compatibility, payload=payload)
+
+            load_cfg.trainer.learning_rate = 0.00002
+            model, encoder = create_model(load_cfg), PointEncoder(create_backbone_from_config(load_cfg.model.encoder))
+            fresh_optimizer = torch.optim.AdamW(model.parameters(), lr=load_cfg.trainer.learning_rate)
+            fresh_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(fresh_optimizer)
+            rng = torch.get_rng_state()
+            load_checkpoint(path, model, encoder, load_cfg, warm_start=True, compatibility=compatibility,
+                            optimizer=fresh_optimizer, scheduler=fresh_scheduler, payload=payload)
+            torch.testing.assert_close(torch.get_rng_state(), rng)
+            torch.testing.assert_close(model.state_dict(), self.model.state_dict())
+            torch.testing.assert_close(encoder.state_dict(), self.encoder.state_dict())
+            self.assertFalse(fresh_optimizer.state)
+            self.assertEqual(fresh_optimizer.param_groups[0]["lr"], load_cfg.trainer.learning_rate)
+            self.assertEqual(fresh_scheduler.best, float("inf"))
+            self.assertEqual(fresh_scheduler.last_epoch, 0)
+
+            with self.assertRaisesRegex(ValueError, "split assignment"):
+                load_checkpoint(path, model, encoder, load_cfg, warm_start=True, payload=payload,
+                                compatibility={**compatibility, "split_signature": "different"})
+            with self.assertRaisesRegex(ValueError, "checkpoint schema"):
+                load_checkpoint(path, model, encoder, load_cfg, warm_start=True,
+                                payload={**payload, "schema": None, "schema_version": "aggfm-stage2-v1"})
+            load_cfg.model.aggfm.observed_seeds = 256
+            with self.assertRaisesRegex(ValueError, "configuration mismatch: model.aggfm"):
+                load_checkpoint(path, model, encoder, load_cfg, warm_start=True, payload=payload)
+
+    def test_warm_start_cli_is_exclusive_and_protects_existing_checkpoints(self):
+        args = ["fruit.enabled=false", "--warm-start", "source.ckpt"]
+        _, known = load_config("aggfm", args)
+        self.assertEqual(known.warm_start, "source.ckpt")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load_config("aggfm", [*args, "--resume", "last.ckpt"])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            source = output / "custom.ckpt"
+            source.touch()
+            with self.assertRaisesRegex(FileExistsError, "warm-start requires a new output.dir"):
+                train_aggfm(["fruit.enabled=false", f"output.dir={output}", "--warm-start", str(source)])
+            (output / "best.ckpt").touch()
+            with self.assertRaisesRegex(FileExistsError, "contains checkpoints"):
+                train_aggfm([*args, f"output.dir={output}"])
+
+    def test_make_passes_geometry_and_warm_start_overrides(self):
+        overrides = "--warm-start source.ckpt model.aggfm.loss.edge_vector=0.1 model.aggfm.loss.curvature=0.1"
+        result = subprocess.check_output(
+            ["make", "-n", "stage2-train", "STAGE2_MODEL=aggfm", "STAGE2_AGGFM_OUTPUT=outputs/geometry",
+             f"STAGE2_AGGFM_OVERRIDES={overrides}"], cwd=repository_root(), text=True,
+        )
+        self.assertIn("output.dir=outputs/geometry", result)
+        self.assertIn(overrides, result)
+
     def test_datasets_all_nonempty_view_combinations_and_full_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -413,20 +520,26 @@ class AGGFMTests(unittest.TestCase):
             self.assertIn("data.max_nodes=256", result)
             self.assertIn("docker compose", result)
 
-    def test_default_seed_budget_is_capped_by_node_limit(self):
+    def test_default_seed_budget_follows_node_limit_and_allows_explicit_override(self):
         cfg, _ = load_config("aggfm", ["fruit.enabled=false"])
         self.assertEqual(cfg.data.max_nodes, 256)
-        self.assertEqual(cfg.model.aggfm.observed_seeds, 128)
+        self.assertEqual(cfg.model.aggfm.observed_seeds, 256)
         self.assertEqual(tiny_config("data.max_nodes=8").model.aggfm.observed_seeds, 8)
+        self.assertEqual(tiny_config("model.aggfm.observed_seeds=5").model.aggfm.observed_seeds, 5)
+        self.assertEqual(cfg.model.aggfm.loss.edge_vector, 0.)
+        self.assertEqual(cfg.model.aggfm.loss.curvature, 0.)
 
     def test_invalid_configuration(self):
         for override in ("model.aggfm.observed_seeds=256", "model.aggfm.observed_seeds=0",
                          "model.aggfm.hidden_dim=31", "model.aggfm.min_seed_distance_m=-1",
+                         "model.aggfm.loss.edge_vector=-0.1", "model.aggfm.loss.curvature=-0.2",
                          "inference.flow_steps=0", "data.pcl_types=[]"):
             with self.assertRaises(ValueError):
                 tiny_config(override)
         with self.assertRaises(ConfigKeyError):
             tiny_config("model.aggfm.unknown_setting=1")
+        with self.assertRaises(ConfigKeyError):
+            tiny_config("model.aggfm.loss.unknown_weight=1")
 
     def test_selected_dispatch_preserves_legacy_view_fanout_and_split_checks(self):
         from tomato_recon.stage2 import main
