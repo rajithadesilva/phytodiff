@@ -84,6 +84,7 @@ class GraphNode:
     visibility: str
     radius_m: float | None = None
     source_slot: int | None = None
+    seed_provenance: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -98,6 +99,8 @@ class GraphNode:
             result["radius_m"] = float(self.radius_m)
         if self.source_slot is not None:
             result["source_slot"] = int(self.source_slot)
+        if self.seed_provenance is not None:
+            result["seed_provenance"] = self.seed_provenance
         return result
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import warnings
 from pathlib import Path
 from typing import Sequence
@@ -105,8 +106,28 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
         settings = cfg.model.aggfm
         if settings.observed_seeds is None:
             settings.observed_seeds = int(cfg.data.max_nodes)
-        if not 1 <= int(settings.observed_seeds) <= int(cfg.data.max_nodes):
+        if type(settings.observed_seeds) is not int or not 1 <= settings.observed_seeds <= int(cfg.data.max_nodes):
             raise ValueError("AG-GFM observed_seeds must be in 1..data.max_nodes")
+        seeds = settings.seeds
+        if seeds.mode not in ("observed_only", "fixed_axial", "adaptive_axial"):
+            raise ValueError("AG-GFM seeds.mode must be observed_only, fixed_axial or adaptive_axial")
+        if seeds.activation not in ("learned", "coverage"):
+            raise ValueError("AG-GFM seeds.activation must be learned or coverage")
+        if type(seeds.max_axial_queries) is not int or seeds.max_axial_queries < 2:
+            raise ValueError("AG-GFM max_axial_queries must be an integer >= 2")
+        if seeds.mode != "observed_only" and seeds.max_axial_queries > int(cfg.data.max_nodes):
+            raise ValueError("AG-GFM max_axial_queries cannot exceed data.max_nodes in axial modes")
+        if type(seeds.fixed_axial_count) is not int or not 0 <= seeds.fixed_axial_count <= seeds.max_axial_queries:
+            raise ValueError("AG-GFM fixed_axial_count must be an integer in 0..max_axial_queries")
+        for key in ("necessity_threshold", "coverage_confidence_threshold"):
+            if type(seeds[key]) not in (int, float) or not 0 <= seeds[key] <= 1:
+                raise ValueError(f"AG-GFM seeds.{key} must be in [0, 1]")
+        for key in ("coverage_sigma_m", "coverage_match_radius_m", "necessity_positive_weight"):
+            if type(seeds[key]) not in (int, float) or not math.isfinite(seeds[key]) or seeds[key] <= 0:
+                raise ValueError(f"AG-GFM seeds.{key} must be finite and positive")
+        for key in ("stem_prior_strength", "height_attention_bias"):
+            if type(seeds[key]) not in (int, float) or not math.isfinite(seeds[key]) or seeds[key] < 0:
+                raise ValueError(f"AG-GFM seeds.{key} must be finite and nonnegative")
         for key in ("hidden_dim", "heads", "blocks", "max_points", "memory_points", "graph_neighbors"):
             if int(settings[key]) < 1:
                 raise ValueError(f"AG-GFM {key} must be positive")
@@ -122,8 +143,9 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
             raise ValueError("AG-GFM anatomical mapping requires the five Stage 1 semantic classes")
         if float(settings.active_logit) <= 0 or float(settings.inactive_logit) >= 0:
             raise ValueError("AG-GFM active/inactive logits must be positive/negative")
-        if any(float(v) < 0 for v in settings.matching.values()) or any(float(v) < 0 for v in settings.loss.values()):
-            raise ValueError("AG-GFM matching/loss weights must be nonnegative")
+        for weights in (settings.matching, settings.loss):
+            if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in weights.values()):
+                raise ValueError("AG-GFM matching/loss weights must be finite and nonnegative")
         if int(cfg.trainer.batch_size) < 1 or int(cfg.trainer.validation_interval) < 1:
             raise ValueError("AG-GFM batch_size/validation_interval must be positive")
         if cfg.trainer.validation_view is not None and cfg.trainer.validation_view not in cfg.data.pcl_types:

@@ -86,6 +86,62 @@ divide those counts by all eligible edges and triplets in the full GT skeleton,
 returning zero when the denominator is empty. The trainer averages these values
 over the plants in each epoch.
 
+### Necessity-Guided Anatomical Seed Generation (NASG)
+
+`observed_only` is the default. In either axial mode, the model first generates
+a provisional observed pool using the same Stage 1 predictions and FPS order.
+An independent generator builds `K` axial queries with
+`u_i = i / (K - 1)` and `q_i = learned_i + W_global(global_feature) + PE(u_i)`.
+The extent head combines the projected global feature, mean spatial memory,
+and observed XYZ spans. It predicts the stem base relative to the lowest
+observed point, a positive stem extent `h`, and a coarse horizontal centre.
+The axial heights are `z_i = base_z + u_i h`. The queries cross-attend to the
+same spatial memory used by the flow, with an optional negative squared height
+bias, then self-attend. A displacement MLP adds query-specific XY offsets to
+the coarse centre. This allows curved and leaning stems with ordered heights.
+
+For axial position `a_i` and provisional observed position `s_j`, the soft
+coverage is `max_j[P(main_stem)_j P(skeleton)_j exp(-||a_i-s_j||² / (2 sigma²))]`.
+The necessity MLP takes the query features, this coverage, nearest observed
+seed distance, soft local density of centreline-shifted points, local
+stem confidence weighted by that density kernel, and the projected global
+feature. Low stem confidence reduces coverage even when other organs are nearby.
+
+`fixed_axial` selects an evenly spaced subset of the bank. `adaptive_axial`
+selects queries per plant when their score meets `necessity_threshold`.
+The learned score is the sigmoid of the necessity logit. The deterministic
+ablation uses `1 - coverage` from the same generator. The remaining slots use
+the provisional FPS order, giving confident stem and junction representatives
+priority over redundant or lower-confidence candidates. Selected axial seeds
+have learned features, existence logits, structural descriptors, and an additive
+main-stem organ logit prior. Both seed types get a learned type embedding and
+enter the same Hungarian match, flow and graph decoder. Necessity selects
+initial candidates. Existence controls survival after the flow.
+
+For supervision, follow the main-stem labels from the annotated root through
+parent links. Intersect the connected GT polyline with planes at the bank's
+relative heights. Coincident consecutive nodes are coalesced. Horizontal
+segments and non-monotonic portions with multiple intersections mask the
+affected heights. Incomplete or forked chains, spans below the annotated base,
+and degenerate extents mask bank supervision. The known prefix can still
+contribute to coverage diagnostics.
+
+Coverage labels use a one-to-one match from sufficiently confident provisional
+observed seeds to GT stem nodes within the configured radius. The matching
+maximises the number of valid pairs and then minimises distance. Uncovered,
+unambiguous GT positions are matched one-to-one to queries by GT-relative
+height. This labels necessary queries independently of their predicted positions
+and activation. Training uses the configured inference-time activation rule.
+
+The auxiliary objective adds
+`lambda_axis L_axis + lambda_extent L_extent + lambda_need L_need + lambda_count L_count`.
+`L_axis` uses Smooth L1 between the initial XYZ bank and interpolated targets,
+and `L_extent` uses Smooth L1 between predicted and annotated vertical extent.
+Both use `xyz_scale_m`. `L_need` is BCE with logits and an optional positive
+class weight. `L_count = |sum(p_need) - sum(need_target)| / K`. These losses
+use all eligible queries, including inactive ones. The flow, edge-vector and
+curvature losses retain their existing weights.
+
 ### Inference
 
 At inference, Euler or Heun integrates from 0 to 1 (20 Heun steps by default).
@@ -103,6 +159,8 @@ in `PlantGraph.postprocessing`, if it would prevent a connected tree.
 | `models/stage2.py`, `stage2.py` | Lazy backend factory and selected CLI dispatcher |
 | `data/aggfm.py` | View adapter, annotation exposure, point-only input and split signatures |
 | `models/flow_matching/seeds.py` | Anatomical candidates sampled from the input scan |
+| `models/flow_matching/axial.py` | Axial queries, soft coverage, and activation |
+| `models/flow_matching/axial_supervision.py` | GT stem interpolation, coverage matching, and auxiliary losses |
 | `models/flow_matching/matching.py` | Partial Hungarian OT and GT structural descriptors |
 | `models/flow_matching/transformer.py` | Query attention, local graph messages, parent/role heads |
 | `models/flow_matching/model.py` | Swappable seeds, pooled memory and vector field |
@@ -193,9 +251,43 @@ make stage2-train-aggfm STAGE2_FREEZE_STAGE1=false \
   STAGE2_AGGFM_OUTPUT=outputs/aggfm/combined/full_top_down_side_finetuned
 ```
 
-The seed budget follows `data.max_nodes` (`STAGE2_MAX_NODES` in Make), which
-defaults to 256. Set `model.aggfm.observed_seeds` to a
-positive value up to the node cap to choose a different seed budget.
+The total candidate cap follows `data.max_nodes` (`STAGE2_MAX_NODES` in Make),
+which defaults to 256. `model.aggfm.observed_seeds` caps the provisional FPS
+pool and defaults to the total cap. An explicit value must be in
+`1..data.max_nodes`. Hybrid modes retain at most the smaller of this observed
+cap and `data.max_nodes - active_axial_count`. Minimum spacing can reduce the
+observed count further.
+
+The NASG defaults under `model.aggfm.seeds` are a 64-query bank, fixed count
+equal to the bank size, learned activation, necessity threshold `0.5`, Gaussian
+width `coverage_sigma_m=0.015`, target radius `coverage_match_radius_m=0.02`,
+confidence threshold `coverage_confidence_threshold=0.5`, and
+`stem_prior_strength=1.0`, `height_attention_bias=1.0`, and
+`necessity_positive_weight=1.0`. Set `height_attention_bias=0` to disable the
+bias. Axial modes require `2 <= max_axial_queries <= data.max_nodes` and
+`0 <= fixed_axial_count <= max_axial_queries`. When lowering the node cap below
+64, set a compatible bank size. Under `model.aggfm.loss`, the defaults for
+`axis`, `extent`, `necessity` and `necessity_count` are `0.1`, `0.1`,
+`0.1` and `0.0`, respectively.
+
+Use the same Stage 1 checkpoint and dataset/view settings for all modes.
+Each command below selects a separate training directory. Hybrid modes can
+start from Stage 1 alone or warm-start from a compatible observed-only Stage 2
+checkpoint.
+
+```bash
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT=outputs/aggfm/observed_only \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.seeds.mode=observed_only"
+
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT=outputs/aggfm/fixed_axial \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.seeds.mode=fixed_axial"
+
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT=outputs/aggfm/adaptive_coverage \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.seeds.mode=adaptive_axial model.aggfm.seeds.activation=coverage"
+
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT=outputs/aggfm/adaptive_learned \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.seeds.mode=adaptive_axial model.aggfm.seeds.activation=learned"
+```
 
 The nonnegative weights `model.aggfm.loss.edge_vector` and
 `model.aggfm.loss.curvature` default to `0.0` and can be enabled independently.
@@ -252,6 +344,13 @@ ordered views, preprocessing and split membership. Choose a separate output
 directory without existing checkpoints. `--warm-start` and `--resume` are mutually
 exclusive.
 
+The same warm-start option accepts an observed-only checkpoint when switching
+to either axial mode. It checks shared configuration and weights strictly,
+allows a different provisional observed cap, and lists every newly initialised
+axial and seed-type parameter. Resume requires the same mode, effective
+objective and architecture. Older observed-only checkpoints use the original
+architecture and objective.
+
 ```bash
 make stage2-train STAGE2_MODEL=aggfm \
   STAGE2_LEARNING_RATE=0.00002 \
@@ -306,6 +405,15 @@ metadata. Input points must be root-centred in metres with Z up. Exported XYZ
 uses this same frame, and the graph source metadata stores the inverse
 normalization transform.
 
+**Preprocessing audit.** The current full-scan preprocessing subtracts the
+annotated GT skeleton root from scan points and skeleton nodes. Side and
+top-down views inherit that frame. Therefore, benchmark inference on a cached
+scan has the GT root translation implicitly in its coordinates even when it
+reads only point arrays. A raw deployment scan requires an independently
+available root estimate or a model trained with a deployment-available frame.
+NASG uses the same input frame and receives Stage 1 outputs and point-derived
+extents. Its generator has no explicit GT arrays, GT extent, GT root or view input.
+
 Evaluation reports node Chamfer, sampled-skeleton Chamfer (eight samples per edge
 plus endpoints), absolute node-count error, junction precision/recall/F1,
 parent accuracy, edge precision/recall, root accuracy/distance, tree validity,
@@ -316,10 +424,25 @@ and per-view aggregates. Original visibility annotations support separately
 named annotated-group target recall/distances, without claiming they describe
 visibility under a newly selected partial view.
 
-Pillow panels display the input cloud, scan-derived seeds, selected
-intermediate flow states coloured by existence, final active nodes/tree, and GT.
-GT is loaded only by evaluation/visualisation. The full trajectory is also saved
-as NPZ for later analysis. Images, graphs, and trajectories are grouped into
+Evaluation also reports per-plant counts for the provisional pool, retained
+observed seeds and active axial seeds. It measures one-to-one stem coverage
+before and after observed budget reduction, mean soft coverage, initial axial
+error, and the learned necessity probabilities and classification scores where
+targets are available. Initial stem coverage uses confident observed and active
+axial candidates. Final stem coverage uses decoded main-stem nodes. GT main-stem
+node recall compares every decoded node to all GT nodes annotated as main stem.
+Matching coverage and survival are reported per seed type where it contributes
+slots, along with the original matched edge and triplet coverage. Numeric
+metrics are averaged overall and by dataset/view.
+Validation still selects checkpoints by skeleton Chamfer on the configured
+validation view.
+
+Pillow panels use orange for observed seeds, blue for active axial seeds, and
+faint grey for inactive queries in the initialisation panel. Intermediate
+colours reflect existence. The trajectory NPZ stores seed provenance in slot
+order, final surviving slot IDs, and the axial bank XYZ, activation mask and
+necessity probabilities for hybrid runs. Graph JSON preserves each node's
+`source_slot` and `seed_provenance`. Images, graphs, and trajectories are grouped into
 separate folders within each split, then by view, with the plant ID as the
 filename. `STAGE2_SELECTED_VIS_COUNT=0` renders every plant in the selected split
 and every selected view. Progress is printed immediately for checkpoint loading,
@@ -361,8 +484,12 @@ outputs/aggfm/<dataset>/<view_combination>/
   supervised by the base objective. A turning cosine captures the magnitude of
   a bend but cannot distinguish its plane or handedness. Validation and
   evaluation use sampled-skeleton Chamfer on reconstructed graphs.
-- Exported nodes inherit `observed` visibility from their scan-derived seeds.
-  Cached evaluation labels describe visibility in the full scan.
+- The axial prior represents one main stem as a function of height. It cannot
+  represent distinct stem positions at the same height. Severe occlusion and
+  Stage 1 confidence errors can affect extent estimates and coverage.
+  Hard activation can drop useful candidates when necessity is miscalibrated.
+- Exported observed seeds carry `observed` visibility and axial seeds carry
+  `inferred_unknown`. Cached GT visibility describes the full scan.
 - AG-GFM exports Stage 2 skeletons and graphs. Integration with Stages 3–5 is
   pending.
 - Evaluation uses seeded point subsampling and dropout-free model evaluation.
@@ -377,6 +504,9 @@ targets, parent masking, directed optimal trees, all dataset/view combinations,
 split isolation, checkpoint/RNG resume, target-free inference, geometry/topology
 metrics and Makefile dispatch. Geometry unit tests cover vector and curvature
 consistency, partial matches, junctions, collapse and endpoint gradients.
+NASG unit tests cover activation and budgets, zero stem evidence, connected and
+ambiguous GT interpolation, necessity labels, full-bank auxiliary gradients,
+checkpoint migration, and deterministic target-free provenance.
 Integration tests run one CPU training
 batch, resume, evaluate, infer and render with temporary fixture data. The CUDA
 test performs a KPConvX forward pass, backward pass, optimizer update and final
@@ -385,7 +515,7 @@ AG-GFM inference.
 ```bash
 docker compose -f docker/docker-compose.yml run --rm \
   -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 train \
-  python -m pytest tests/unit/test_aggfm.py tests/unit/test_aggfm_geometry.py tests/integration/test_aggfm.py -q
+  python -m pytest tests/unit/test_aggfm.py tests/unit/test_aggfm_geometry.py tests/unit/test_aggfm_nasg.py -q
 
 docker compose -f docker/docker-compose.yml run --rm train \
   python -m pytest tests/integration/test_aggfm.py -k cuda -q

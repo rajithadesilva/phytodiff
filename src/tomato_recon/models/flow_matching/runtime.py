@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import hashlib
+import logging
 from pathlib import Path
 import random
 
@@ -9,6 +10,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from tomato_recon.config import STAGE_CONFIGS, repository_root
 from tomato_recon.models.encoders.base import PointEncoder
 from tomato_recon.models.encoders.registry import create_backbone_from_config
 
@@ -17,6 +19,7 @@ from .model import AGGFMModel
 from .topology import decode
 
 SCHEMA = "aggfm-stage2"
+LOGGER = logging.getLogger(__name__)
 ENCODER_KEYS = ("name", "input_dim", "output_dim", "global_dim", "num_semantic_classes",
                 "grid_size", "shell_sizes", "layer_blocks", "init_channels", "channel_scaling",
                 "radius_scaling", "neighbor_limits", "kernel_radius", "attention_groups")
@@ -31,7 +34,8 @@ def file_hash(path):
 
 
 def create_model(cfg):
-    return AGGFMModel(int(cfg.model.encoder.output_dim), cfg.model.aggfm)
+    return AGGFMModel(int(cfg.model.encoder.output_dim), cfg.model.aggfm,
+                      global_dim=int(cfg.model.encoder.global_dim), max_nodes=int(cfg.data.max_nodes))
 
 
 def check_preprocessing(compatibility, available):
@@ -97,7 +101,7 @@ def predict(model, encoder, data, cfg, *, steps=None, on_step=None):
     seeds, memory = model.condition(output)
     state, heads = integrate(model, seeds, memory, steps=int(cfg.inference.flow_steps if steps is None else steps),
                               solver=str(cfg.inference.solver), on_step=on_step)
-    prediction = decode(state, heads, data.plant_id, cfg.inference)
+    prediction = decode(state, heads, data.plant_id, cfg.inference, seed_provenance=seeds.provenance)
     prediction.graph.source.update(dataset=data.dataset, view=data.view,
                                    normalised_to_original=data.metadata.get("normalised_to_original"))
     return prediction, seeds
@@ -123,8 +127,14 @@ def require_schema(payload):
 
 def _checkpoint_config(payload):
     cfg = OmegaConf.create(payload["config"])
+    settings = cfg.model.aggfm
     for name in ("edge_vector", "curvature"):
-        cfg.model.aggfm.loss.setdefault(name, 0.0)
+        settings.loss.setdefault(name, 0.0)
+    if "seeds" not in settings:
+        defaults = OmegaConf.load(repository_root() / "configs" / STAGE_CONFIGS["aggfm"]).model.aggfm
+        settings.seeds = defaults.seeds
+        for name in ("axis", "extent", "necessity", "necessity_count"):
+            settings.loss.setdefault(name, defaults.loss[name])
     return cfg
 
 
@@ -161,14 +171,25 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         raise ValueError("AG-GFM dataset/view selection mismatch")
     if payload["max_nodes"] != int(cfg.data.max_nodes):
         raise ValueError("AG-GFM max_nodes mismatch")
+    saved_mode = OmegaConf.select(saved, "model.aggfm.seeds.mode", default="observed_only")
+    current_mode = OmegaConf.select(cfg, "model.aggfm.seeds.mode", default="observed_only")
+    upgrade = warm_start and saved_mode == "observed_only" and current_mode != "observed_only"
     for section in ("model.aggfm", "model.encoder"):
         before, after = [OmegaConf.to_container(OmegaConf.select(c, section), resolve=True)
                          for c in (saved, cfg)]
         if section == "model.encoder":
             before, after = [{key: val.get(key) for key in ENCODER_KEYS} for val in (before, after)]
-        elif warm_start:
-            before.pop("loss")
-            after.pop("loss")
+        else:
+            for settings in (before, after):
+                if warm_start:
+                    settings.pop("loss")
+                if upgrade or saved_mode == current_mode == "observed_only":
+                    settings.pop("seeds", None)
+                if upgrade:
+                    settings.pop("observed_seeds")
+                if not warm_start and saved_mode == current_mode == "observed_only":
+                    for key in ("axis", "extent", "necessity", "necessity_count"):
+                        settings["loss"].pop(key, None)
         if before != after:
             raise ValueError(f"AG-GFM configuration mismatch: {section}")
     if resume:
@@ -191,8 +212,18 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         raise ValueError("AG-GFM checkpoint missing Stage 1 provenance")
     if stage1_hash is not None and payload["stage1_checkpoint_sha256"] != stage1_hash:
         raise ValueError("AG-GFM Stage 1 source mismatch")
-    model.load_state_dict(payload["model_state"])
+    model_state = payload["model_state"]
+    new_parameters = {}
+    if upgrade:
+        new_parameters = {key: value for key, value in model.state_dict().items()
+                          if key.startswith(("axial.", "seed_type_embedding."))}
+        if new_parameters.keys() & model_state.keys():
+            raise ValueError("Observed-only checkpoint unexpectedly contains axial seed parameters")
+        model_state = {**model_state, **new_parameters}
+    model.load_state_dict(model_state, strict=True)
     encoder.load_state_dict(payload["stage1_state"])
+    if new_parameters:
+        LOGGER.warning("Warm-start newly initialized AG-GFM parameters: %s", ", ".join(sorted(new_parameters)))
     if warm_start:
         return payload
     for component, key in ((optimizer, "optimizer_state"), (scheduler, "scheduler_state"), (scaler, "scaler_state")):

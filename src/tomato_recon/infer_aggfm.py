@@ -7,6 +7,7 @@ from pathlib import Path
 from tomato_recon.data.aggfm import load_input, sample_points
 from tomato_recon.export.ply import write_point_ply
 from tomato_recon.models.flow_matching.runtime import check_preprocessing, load_runtime, predict
+from tomato_recon.models.flow_matching.seeds import SeedType, seed_type_names
 
 
 def run(checkpoint, input_path, output, *, view="full", steps=None, seed=None, dataset=None):
@@ -29,7 +30,12 @@ def run(checkpoint, input_path, output, *, view="full", steps=None, seed=None, d
               "parent_index": prediction.parent_index.cpu().tolist(),
               "parent_flow": prediction.parent_flow.cpu().tolist(), "edges": prediction.edges.cpu().tolist(),
               "source_slots": prediction.source_slots.cpu().tolist(), "graph": prediction.graph.to_dict(),
-              "observed_seeds": seeds.state[:, :3].cpu().tolist()}
+              "observed_seeds": seeds.state[seeds.provenance == SeedType.OBSERVED, :3].cpu().tolist(),
+              "seed_provenance": seed_type_names(seeds.provenance)}
+    if seeds.axial is not None:
+        result.update(axial_query_xyz=seeds.axial.xyz.cpu().tolist(),
+                      axial_query_active=seeds.axial.active.cpu().tolist(),
+                      necessity_probabilities=seeds.axial.necessity_logits.sigmoid().cpu().tolist())
     (output / "skeleton.json").write_text(json.dumps(result, indent=2) + "\n")
     (output / "graph.json").write_text(json.dumps(result["graph"], indent=2) + "\n")
     return result

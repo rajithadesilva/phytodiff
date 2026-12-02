@@ -3,6 +3,7 @@
 import torch
 from torch.nn import functional as F
 
+from .axial_supervision import axial_losses
 from .flow import interpolate, supervised_endpoint
 from .matching import match_slots, target_structure
 from .transformer import parent_mask
@@ -147,9 +148,14 @@ def training_loss(model, seeds, memory, data, cfg, *, time=None):
         total = total + weighted_vector
     if curvature_weight:
         total = total + weighted_curvature
+    auxiliary = {}
+    if seeds.axial is not None:
+        auxiliary, coverage = axial_losses(seeds, data, cfg)
+        total = total + sum(float(cfg.loss[name]) * value for name, value in auxiliary.items())
+        geometry_diagnostics.update(coverage)
     return {
         "loss": total, **losses, "structure": structure, "organ": organ,
         "edge_vector": vector, "curvature": curvature,
         "weighted_edge_vector": weighted_vector, "weighted_curvature": weighted_curvature,
-        **geometry_diagnostics,
+        **geometry_diagnostics, **auxiliary,
     }, match.diagnostics

@@ -12,6 +12,11 @@ from PIL import Image, ImageDraw, ImageFont
 from tomato_recon.data.aggfm import dataset_compatibility, from_sample, sample_points
 from tomato_recon.data.processed import PointCloudViewDataset
 from tomato_recon.models.flow_matching.runtime import check_evaluation_compatibility, load_runtime, predict
+from tomato_recon.models.flow_matching.seeds import SeedType, seed_type_names
+
+OBSERVED_COLOR = (220, 110, 35)
+AXIAL_COLOR = (35, 102, 219)
+INACTIVE_COLOR = (216, 219, 221)
 
 
 def render(path, data, seeds, prediction, states, frames):
@@ -21,7 +26,10 @@ def render(path, data, seeds, prediction, states, frames):
     cloud = data.xyz.cpu().numpy()
     cloud = cloud[np.linspace(0, len(cloud)-1, min(2000, len(cloud)), dtype=int)]
     gt, pred = data.target_xyz.cpu().numpy(), prediction.node_xyz.cpu().numpy()
-    extent = np.concatenate((cloud, gt, pred))[:, [0, 2]]
+    initial = seeds.state[:, :3].cpu().numpy()
+    bank = seeds.axial
+    inactive = bank.xyz[~bank.active].cpu().numpy() if bank is not None else initial[:0]
+    extent = np.concatenate((cloud, gt, pred, initial, inactive))[:, [0, 2]]
     minimum, maximum = extent.min(0), extent.max(0)
     scale = (panel_size - 2 * margin) / max(float((maximum - minimum).max()), 0.04)
     centre = (minimum + maximum) / 2
@@ -31,15 +39,23 @@ def render(path, data, seeds, prediction, states, frames):
         xy[:, 1] = panel_size - xy[:, 1]
         return xy
 
-    initial = seeds.state[:, :3].cpu().numpy()
-    panels = [("Scan-derived seeds", initial, [], [(220, 110, 35)] * len(initial))]
+    axial = (seeds.provenance == SeedType.AXIAL_LATENT).cpu().tolist()
+    initial_colors = [AXIAL_COLOR if latent else OBSERVED_COLOR for latent in axial]
+    title = "Initial seeds (axial in blue, inactive in grey)" if bank is not None else "Scan-derived seeds"
+    panels = [(title, np.concatenate((inactive, initial)), [],
+               [INACTIVE_COLOR] * len(inactive) + initial_colors)]
     for index in selected:
         time, state = states[index]
         probability = state[:, 3].sigmoid().numpy()
-        colors = [(int(220 * p), int(70 + 130 * p), int(220 * (1-p))) for p in probability]
-        panels.append((f"Flow t={time:.2f} | colour = existence", state[:, :3].numpy(), [], colors))
+        colors = [
+            (int(155 - 120 * p), int(185 - 83 * p), 219) if latent
+            else (int(220 * p), int(70 + 130 * p), int(220 * (1-p)))
+            for p, latent in zip(probability, axial)
+        ]
+        panels.append((f"Flow t={time:.2f} | colour shows existence", state[:, :3].numpy(), [], colors))
     panels.append((f"Final active nodes + predicted edges ({len(pred)})", pred,
-                   prediction.edges.cpu().tolist(), [(220, 110, 35)] * len(pred)))
+                   prediction.edges.cpu().tolist(),
+                   [initial_colors[slot] for slot in prediction.source_slots.cpu().tolist()]))
     target_edges = [(parent, child) for child, parent in enumerate(data.target_parent.cpu().tolist()) if parent >= 0]
     panels.append(("Full GT skeleton (evaluation only)", gt, target_edges, [(185, 42, 34)] * len(gt)))
     columns = min(4, len(panels))
@@ -115,9 +131,16 @@ def visualize(checkpoint, output, *, split="test", dataset=None, views=None, pro
         print(f"{sample_label} | Rendering {len(prediction.node_xyz)} active nodes", flush=True)
         render(image_path, data, seeds, prediction, states, frames)
         print(f"{sample_label} | Saved image {image_path}", flush=True)
+        bank = seeds.axial
+        axial = {} if bank is None else {
+            "axial_query_xyz": bank.xyz.cpu().numpy(),
+            "axial_query_active": bank.active.cpu().numpy(),
+            "necessity_probabilities": bank.necessity_logits.sigmoid().cpu().numpy(),
+        }
         np.savez_compressed(trajectory_path, times=[t for t, _ in states],
                              states=np.stack([z.numpy() for _, z in states]),
-                             active_slots=prediction.source_slots.cpu().numpy())
+                             active_slots=prediction.source_slots.cpu().numpy(),
+                             seed_provenance=seed_type_names(seeds.provenance), **axial)
         print(f"{sample_label} | Saved trajectory {trajectory_path}", flush=True)
         graph_path.write_text(json.dumps(prediction.graph.to_dict(), indent=2) + "\n")
         print(f"{sample_label} | Saved graph {graph_path}", flush=True)

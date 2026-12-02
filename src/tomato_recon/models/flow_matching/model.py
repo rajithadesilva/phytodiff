@@ -3,20 +3,31 @@
 import torch
 from torch import nn
 
-from .seeds import AnatomicalSeeds, diverse_indices
+from .axial import AxialSeedGenerator
+from .seeds import AnatomicalSeeds, Seeds, SeedType, diverse_indices, retain_observed
 from .transformer import QueryTransformer
 
 
 class AGGFMModel(nn.Module):
-    def __init__(self, point_dim, cfg):
+    def __init__(self, point_dim, cfg, *, global_dim=None, max_nodes=None):
         super().__init__()
         self.cfg = cfg
         self.seeds = AnatomicalSeeds(point_dim, cfg)
         self.memory_projection = nn.Linear(point_dim + 3, int(cfg.hidden_dim))
         self.field = QueryTransformer(cfg)
+        settings = cfg.get("seeds")
+        self.axial = None
+        if settings is not None and settings.mode != "observed_only":
+            if global_dim is None or max_nodes is None:
+                raise ValueError("Axial seed generation requires global_dim and max_nodes")
+            self.axial = AxialSeedGenerator(global_dim, cfg)
+            self.seed_type_embedding = nn.Embedding(len(SeedType), int(cfg.hidden_dim))
+            with torch.no_grad():
+                self.seed_type_embedding.weight[SeedType.OBSERVED].zero_()
+            self.max_nodes = max_nodes
 
     def condition(self, output):
-        seeds = self.seeds(output)
+        observed = self.seeds(output)
         xyz, features = output.point_xyz[0], output.point_features[0]
         # Spatial pooling into nearest sampled anchors. All input features contribute.
         indices = diverse_indices(xyz, xyz.new_ones(len(xyz)), int(self.cfg.memory_points))
@@ -26,7 +37,31 @@ class AGGFMModel(nn.Module):
         pooled.index_add_(0, assignment, features)
         counts = torch.bincount(assignment, minlength=len(indices)).clamp_min(1)[:, None]
         pooled = pooled / counts
-        memory = self.memory_projection(torch.cat((pooled, xyz[indices]/self.cfg.xyz_scale_m), -1))
+        anchors = xyz[indices]
+        memory = self.memory_projection(torch.cat((pooled, anchors / self.cfg.xyz_scale_m), -1))
+        if self.axial is None:
+            return observed, memory
+
+        axial, bank = self.axial(output, memory, anchors, observed)
+        settings = self.cfg.seeds
+        retained = retain_observed(observed, self.max_nodes - len(axial.state),
+                                   float(settings.coverage_match_radius_m),
+                                   float(settings.coverage_confidence_threshold))
+        provenance = torch.cat((observed.provenance[retained], axial.provenance))
+        axial_features = axial.features
+        if self.seeds.class_embedding is not None:
+            axial_features = axial_features + axial.organ_logits.softmax(-1) @ self.seeds.class_embedding.weight
+        features = torch.cat((observed.features[retained], axial_features))
+        seeds = Seeds(
+            state=torch.cat((observed.state[retained], axial.state)),
+            features=features + self.seed_type_embedding(provenance),
+            organ_logits=torch.cat((observed.organ_logits[retained], axial.organ_logits)),
+            structure=torch.cat((observed.structure[retained], axial.structure)),
+            provenance=provenance,
+            stem_confidence=observed.stem_confidence[retained],
+            provisional=observed,
+            axial=bank,
+        )
         return seeds, memory
 
     def forward(self, state, time, seeds, memory):

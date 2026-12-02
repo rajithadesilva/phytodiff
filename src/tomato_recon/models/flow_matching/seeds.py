@@ -1,11 +1,31 @@
 """Anatomical seeds sampled from the input point cloud."""
 
 from dataclasses import dataclass
+from enum import IntEnum
 
 import torch
 from torch import Tensor, nn
 
-from tomato_recon.data.schemas import EncoderOutput
+from tomato_recon.data.schemas import EncoderOutput, SemanticClass
+
+
+class SeedType(IntEnum):
+    OBSERVED = 0
+    AXIAL_LATENT = 1
+
+
+def seed_type_names(provenance: Tensor) -> list[str]:
+    return [SeedType(value).name.lower() for value in provenance.detach().cpu().tolist()]
+
+
+@dataclass
+class AxialBank:
+    xyz: Tensor
+    extent: Tensor
+    relative_height: Tensor
+    necessity_logits: Tensor
+    coverage: Tensor
+    active: Tensor
 
 
 @dataclass
@@ -14,6 +34,31 @@ class Seeds:
     features: Tensor
     organ_logits: Tensor
     structure: Tensor  # log(1 + root path / xyz_scale), junction probability
+    provenance: Tensor | None = None
+    stem_confidence: Tensor | None = None
+    junction_confidence: Tensor | None = None
+    provisional: "Seeds | None" = None
+    axial: AxialBank | None = None
+
+
+def structure_descriptor(raw: Tensor) -> Tensor:
+    return torch.stack((torch.nn.functional.softplus(raw[:, 0]), raw[:, 1].sigmoid()), -1)
+
+
+@torch.no_grad()
+def retain_observed(seeds: Seeds, count: int, radius: float, confidence: float) -> Tensor:
+    """Reserve confident stem and junction representatives, then fill in FPS order."""
+    indices = torch.arange(len(seeds.state), device=seeds.state.device)
+    if count == 0 or count >= len(indices):
+        return indices[:count]
+    xyz = seeds.state[:, :3]
+    nearby_earlier = (torch.cdist(xyz, xyz) <= radius).tril(diagonal=-1)
+    protected = torch.zeros_like(indices, dtype=torch.bool)
+    for scores in (seeds.stem_confidence, seeds.junction_confidence):
+        supported = scores >= confidence
+        protected |= supported & ~(nearby_earlier & supported[None]).any(dim=1)
+    selected = torch.cat((indices[protected], indices[~protected]))[:count]
+    return selected.sort().values
 
 
 @torch.no_grad()
@@ -68,9 +113,10 @@ class AnatomicalSeeds(nn.Module):
                              semantic[:, 0] * 0, semantic[:, 0] + semantic[:, 3]), -1)
         prior = prior[indices].clamp_min(1e-5).log()
         organs = organs + prior
-        structure = self.structure_head(features)
-        structure = torch.stack((torch.nn.functional.softplus(structure[:, 0]),
-                                 structure[:, 1].sigmoid()), -1)
+        structure = structure_descriptor(self.structure_head(features))
         if self.class_embedding is not None:
             features = features + organs.softmax(-1) @ self.class_embedding.weight
-        return Seeds(state, features, organs, structure)
+        return Seeds(state, features, organs, structure,
+                     provenance=torch.full_like(indices, SeedType.OBSERVED),
+                     stem_confidence=semantic[indices, SemanticClass.MAIN_STEM] * skeleton_probability[indices],
+                     junction_confidence=junction[indices])

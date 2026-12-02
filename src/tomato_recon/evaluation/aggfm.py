@@ -8,8 +8,15 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from tomato_recon.data.aggfm import from_sample, sample_points
-from tomato_recon.models.flow_matching.losses import chamfer
+from tomato_recon.data.schemas import ORGAN_TYPE_NAMES, OrganType
+from tomato_recon.models.flow_matching.axial import soft_coverage
+from tomato_recon.models.flow_matching.axial_supervision import (
+    axial_targets, covered_nodes, main_stem_chain, observed_stem_coverage,
+)
+from tomato_recon.models.flow_matching.losses import chamfer, matched_geometry_losses
+from tomato_recon.models.flow_matching.matching import match_slots
 from tomato_recon.models.flow_matching.runtime import predict
+from tomato_recon.models.flow_matching.seeds import SeedType
 
 
 def sample_skeleton(xyz, parent, samples=8):
@@ -85,6 +92,78 @@ def aggregate(rows):
     return {key: sum(values) / len(values) for key, values in totals.items()}
 
 
+def necessity_metrics(bank, targets, threshold):
+    probability = bank.necessity_logits.sigmoid()
+    result = {
+        "necessity_probabilities": probability.tolist(),
+        "necessity_probability_mean": float(probability.mean()),
+        "necessity_labelled_queries": int(targets.valid.sum()),
+        "necessity_targets": [int(label) if valid else None
+                              for label, valid in zip(targets.necessity.tolist(), targets.valid.tolist())],
+        "axial_query_active": bank.active.tolist(),
+    }
+    if targets.valid.any():
+        p = probability[targets.valid] >= threshold
+        t = targets.necessity[targets.valid].bool()
+        tp = int((p & t).sum())
+        precision = tp / max(int(p.sum()), 1)
+        recall = tp / max(int(t.sum()), 1)
+        error = (bank.xyz[targets.valid] - targets.xyz[targets.valid]).norm(dim=-1)
+        result.update(necessity_accuracy=float((p == t).float().mean()),
+                      necessity_precision=precision, necessity_recall=recall,
+                      necessity_f1=2 * precision * recall / max(precision + recall, 1e-8),
+                      initial_axial_error_m=float(error.mean()))
+    return result
+
+
+@torch.no_grad()
+def seed_metrics(seeds, prediction, data, cfg):
+    observed = seeds.provenance == SeedType.OBSERVED
+    observed_count = int(observed.sum())
+    provisional_count = len(seeds.provisional.state) if seeds.provisional is not None else observed_count
+    result = {"provisional_observed_seeds": provisional_count, "retained_observed_seeds": observed_count,
+              "active_axial_seeds": len(observed) - observed_count}
+    match = match_slots(seeds, data, cfg.matching, float(cfg.xyz_scale_m))
+    _, _, geometry = matched_geometry_losses(seeds.state[:, :3], data, match)
+    result.update({key: float(value) for key, value in geometry.items()})
+    for kind in SeedType:
+        key = kind.name.lower()
+        slots = seeds.provenance == kind
+        matched = int(slots[match.source].sum())
+        survived = int(slots[prediction.source_slots].sum())
+        count = int(slots.sum())
+        result[f"matched_{key}_count"] = matched
+        result[f"surviving_{key}_count"] = survived
+        result[f"matching_coverage_{key}"] = matched / count if count else None
+        result[f"survival_rate_{key}"] = survived / count if count else None
+
+    stem = main_stem_chain(data)
+    covered, coverage = observed_stem_coverage(seeds, stem, cfg.seeds)
+    if len(stem.xyz):
+        result.update({key: float(value) for key, value in coverage.items()})
+    annotated_stem = (data.target_xyz[data.organ_type == OrganType.MAIN_STEM]
+                      if data.organ_type is not None else data.target_xyz[:0])
+    result["gt_main_stem_node_count"] = len(annotated_stem)
+    if len(annotated_stem):
+        radius = float(cfg.seeds.coverage_match_radius_m)
+        confident = seeds.stem_confidence >= float(cfg.seeds.coverage_confidence_threshold)
+        initial_stem = torch.cat((seeds.state[observed, :3][confident], seeds.state[~observed, :3]))
+        reconstructed_stem = [node.organ_type == ORGAN_TYPE_NAMES[OrganType.MAIN_STEM]
+                              for node in prediction.graph.nodes]
+        pred_stem = prediction.node_xyz[prediction.node_xyz.new_tensor(reconstructed_stem, dtype=torch.bool)]
+        for key, points in (("initial_main_stem_coverage", initial_stem), ("final_main_stem_coverage", pred_stem),
+                            ("gt_main_stem_node_recall", prediction.node_xyz)):
+            result[key] = float(covered_nodes(points, annotated_stem, radius).float().mean())
+    bank = seeds.axial
+    if bank is not None:
+        targets = axial_targets(stem, covered, bank.relative_height)
+        result.update(necessity_metrics(bank, targets, float(cfg.seeds.necessity_threshold)))
+        retained_coverage, _ = soft_coverage(bank.xyz, seeds.state[observed, :3], seeds.stem_confidence,
+                                             float(cfg.seeds.coverage_sigma_m))
+        result.update(soft_coverage_before=float(bank.coverage.mean()), soft_coverage_after=float(retained_coverage.mean()))
+    return result
+
+
 def _print_sample_progress(label, completed, total, started, previous_width=0):
     elapsed = time.perf_counter() - started
     eta = timedelta(seconds=int(elapsed / completed * (total - completed))) if completed else "--:--:--"
@@ -114,12 +193,13 @@ def evaluate_dataset(model, encoder, cfg, dataset, *, steps=None, max_samples=No
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         started = time.perf_counter()
-        prediction, _ = predict(model, encoder, data.points_only(), cfg, steps=steps)
+        prediction, seeds = predict(model, encoder, data.points_only(), cfg, steps=steps)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         runtime = time.perf_counter() - started
         row = {"plant_id": data.plant_id, "dataset": data.dataset, "view": data.view,
-               **metrics(prediction, data), "inference_seconds": runtime}
+               **metrics(prediction, data), **seed_metrics(seeds, prediction, data, cfg.model.aggfm),
+               "inference_seconds": runtime}
         rows.append(row)
         if progress_label is not None:
             progress_width = _print_sample_progress(

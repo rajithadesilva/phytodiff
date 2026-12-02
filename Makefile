@@ -79,6 +79,7 @@ STAGE2_VIS_CHECKPOINT ?= $(if $(filter points_stage1,$(STAGE2_VIS_VARIANT)),$(ST
 STAGE2_VIS_OUTPUT ?= $(if $(filter points_stage1,$(STAGE2_VIS_VARIANT)),$(STAGE2_STAGE1_OUTPUT),$(STAGE2_OUTPUT_ROOT)/$(STAGE2_VIS_VARIANT))/test_diffusion_frames
 
 # AG-GFM configuration and dataset/view-specific output paths.
+# Select NASG via STAGE2_AGGFM_OVERRIDES="model.aggfm.seeds.mode=adaptive_axial".
 STAGE2_AGGFM_CONFIG ?= configs/flow_matching/aggfm.yaml
 STAGE2_AGGFM_OVERRIDES ?=
 empty :=

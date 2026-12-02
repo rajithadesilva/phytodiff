@@ -11,6 +11,7 @@ from tomato_recon.data.schemas import (
     GraphEdge, GraphNode, ORGAN_TYPE_NAMES, PlantGraph, TOPOLOGY_ROLE_NAMES,
 )
 
+from .seeds import seed_type_names
 
 @dataclass
 class Prediction:
@@ -51,7 +52,7 @@ def rooted_tree(logits: Tensor, root: int, allowed: Tensor | None = None):
     return parents.to(logits.device), edges.to(logits.device)
 
 
-def decode(state, output, plant_id, cfg) -> Prediction:
+def decode(state, output, plant_id, cfg, *, seed_provenance=None) -> Prediction:
     confidence = state[:, 3].sigmoid()
     active = confidence >= float(cfg.existence_threshold)
     if int(active.sum()) < int(cfg.min_nodes):
@@ -79,12 +80,14 @@ def decode(state, output, plant_id, cfg) -> Prediction:
     # otherwise synchronize CUDA once for almost every node/edge field.
     node_values = torch.cat((xyz, confidence[slots, None]), -1).detach().cpu().tolist()
     node_labels = torch.stack((organ, role, slots), -1).cpu().tolist()
+    provenance = seed_type_names(seed_provenance[slots]) if seed_provenance is not None else [None] * len(slots)
     nodes = []
-    for i, (values, labels) in enumerate(zip(node_values, node_labels)):
+    for i, (values, labels, seed_type) in enumerate(zip(node_values, node_labels, provenance)):
         organ_id, role_id, source_slot = labels
+        visibility = "inferred_unknown" if seed_type == "axial_latent" else "observed"
         nodes.append(GraphNode(i, values[:3], ORGAN_TYPE_NAMES[organ_id],
                                TOPOLOGY_ROLE_NAMES[0 if i == root else max(1, role_id)],
-                               values[3], "observed", source_slot=source_slot))
+                               values[3], visibility, source_slot=source_slot, seed_provenance=seed_type))
     probabilities = logits.softmax(-1)
     edge_pairs = edges.cpu().tolist()
     edge_confidence = probabilities[edges[:, 1], edges[:, 0]].detach().cpu().tolist()
