@@ -1,6 +1,7 @@
 """Complete Stage 1 extraction, provenance, compatible and resumable checkpoints."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 import hashlib
 import logging
 from pathlib import Path
@@ -34,6 +35,11 @@ def file_hash(path):
 
 
 def create_model(cfg):
+    if cfg.model.aggfm.get("variant", "slots") == "stem_branch":
+        from .stem_branch import StemBranchModel
+
+        return StemBranchModel(int(cfg.model.encoder.output_dim), int(cfg.model.encoder.global_dim),
+                               cfg.model.aggfm)
     return AGGFMModel(int(cfg.model.encoder.output_dim), cfg.model.aggfm,
                       global_dim=int(cfg.model.encoder.global_dim), max_nodes=int(cfg.data.max_nodes))
 
@@ -98,13 +104,36 @@ def predict(model, encoder, data, cfg, *, steps=None, on_step=None):
     model.eval()
     encoder.eval()
     output = extract_stage1(encoder, data.points_only())
-    seeds, memory = model.condition(output)
-    state, heads = integrate(model, seeds, memory, steps=int(cfg.inference.flow_steps if steps is None else steps),
-                              solver=str(cfg.inference.solver), on_step=on_step)
-    prediction = decode(state, heads, data.plant_id, cfg.inference, seed_provenance=seeds.provenance)
+    steps = int(cfg.inference.flow_steps if steps is None else steps)
+    if cfg.model.aggfm.get("variant", "slots") == "stem_branch":
+        if steps < 0:
+            raise ValueError("stem_branch steps must be nonnegative; zero disables refinement")
+        prediction = model.predict(output, data, steps=steps, solver=str(cfg.inference.solver), on_step=on_step)
+        seeds = None
+    else:
+        seeds, memory = model.condition(output)
+        state, heads = integrate(model, seeds, memory, steps=steps, solver=str(cfg.inference.solver), on_step=on_step)
+        prediction = decode(state, heads, data.plant_id, cfg.inference, seed_provenance=seeds.provenance)
+    transform = data.metadata.get("normalised_to_original")
+    if data.frame_origin is not None:
+        transform = np.asarray(transform, dtype=float).copy() if transform is not None else np.eye(4)
+        transform[:3, 3] += transform[:3, :3] @ data.frame_origin.detach().cpu().numpy()
+        transform = transform.tolist()
     prediction.graph.source.update(dataset=data.dataset, view=data.view,
-                                   normalised_to_original=data.metadata.get("normalised_to_original"))
+                                   input_frame=cfg.data.get("stage2_frame", "cached"),
+                                   normalised_to_original=transform)
     return prediction, seeds
+
+
+def restore_prediction(prediction, data):
+    """Return exported coordinates to the supplied scan frame."""
+    if data.frame_origin is None:
+        return prediction
+    xyz = prediction.node_xyz + data.frame_origin
+    nodes = [replace(node, xyz=row) for node, row in zip(prediction.graph.nodes, xyz.cpu().tolist())]
+    source = dict(prediction.graph.source, normalised_to_original=data.metadata.get("normalised_to_original"),
+                  model_frame_origin_xyz=data.frame_origin.cpu().tolist())
+    return replace(prediction, node_xyz=xyz, graph=replace(prediction.graph, nodes=nodes, source=source))
 
 
 def rng_state():
@@ -171,9 +200,16 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         raise ValueError("AG-GFM dataset/view selection mismatch")
     if payload["max_nodes"] != int(cfg.data.max_nodes):
         raise ValueError("AG-GFM max_nodes mismatch")
+    if saved.data.get("stage2_frame", "cached") != cfg.data.get("stage2_frame", "cached"):
+        raise ValueError("AG-GFM coordinate frame mismatch")
+    variant = cfg.model.aggfm.get("variant", "slots")
+    if saved.model.aggfm.get("variant", "slots") != variant:
+        raise ValueError("AG-GFM variant mismatch")
+    add_refiner = (variant == "stem_branch" and warm_start and cfg.model.aggfm.stem_branch.refine
+                   and not saved.model.aggfm.stem_branch.refine)
     saved_mode = OmegaConf.select(saved, "model.aggfm.seeds.mode", default="observed_only")
     current_mode = OmegaConf.select(cfg, "model.aggfm.seeds.mode", default="observed_only")
-    upgrade = warm_start and saved_mode == "observed_only" and current_mode != "observed_only"
+    upgrade = variant == "slots" and warm_start and saved_mode == "observed_only" and current_mode != "observed_only"
     for section in ("model.aggfm", "model.encoder"):
         before, after = [OmegaConf.to_container(OmegaConf.select(c, section), resolve=True)
                          for c in (saved, cfg)]
@@ -181,6 +217,11 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
             before, after = [{key: val.get(key) for key in ENCODER_KEYS} for val in (before, after)]
         else:
             for settings in (before, after):
+                settings.pop("variant", None)
+                if variant == "slots":
+                    settings.pop("stem_branch", None)
+                elif add_refiner:
+                    settings["stem_branch"].pop("refine")
                 if warm_start:
                     settings.pop("loss")
                 if upgrade or saved_mode == current_mode == "observed_only":
@@ -193,6 +234,8 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         if before != after:
             raise ValueError(f"AG-GFM configuration mismatch: {section}")
     if resume:
+        if saved.trainer.get("selection_metric", "chamfer") != cfg.trainer.get("selection_metric", "chamfer"):
+            raise ValueError("AG-GFM resume checkpoint selection mismatch")
         for key in ("freeze_stage1", "batch_size", "learning_rate", "stage1_learning_rate", "validation_view"):
             if saved.trainer.get(key) != cfg.trainer.get(key):
                 raise ValueError(f"AG-GFM resume trainer mismatch: {key}")
@@ -214,11 +257,12 @@ def load_checkpoint(path, model, encoder, cfg, *, compatibility=None, stage1_has
         raise ValueError("AG-GFM Stage 1 source mismatch")
     model_state = payload["model_state"]
     new_parameters = {}
-    if upgrade:
+    if upgrade or add_refiner:
+        prefixes = ("axial.", "seed_type_embedding.") if upgrade else ("refiner.",)
         new_parameters = {key: value for key, value in model.state_dict().items()
-                          if key.startswith(("axial.", "seed_type_embedding."))}
+                          if key.startswith(prefixes)}
         if new_parameters.keys() & model_state.keys():
-            raise ValueError("Observed-only checkpoint unexpectedly contains axial seed parameters")
+            raise ValueError("AG-GFM warm-start checkpoint unexpectedly contains new parameters")
         model_state = {**model_state, **new_parameters}
     model.load_state_dict(model_state, strict=True)
     encoder.load_state_dict(payload["stage1_state"])

@@ -20,6 +20,7 @@ STAGE_CONFIGS = {
     "kpconvx": "encoder/kpconvx.yaml",
     "diffusion": "diffusion/default.yaml",
     "aggfm": "flow_matching/aggfm.yaml",
+    "stem_branch": "flow_matching/stem_branch.yaml",
     "graph": "graph/default.yaml",
     "parametric": "parametric/default.yaml",
     "joint": "experiment/combined_stage1_K256.yaml",
@@ -104,6 +105,24 @@ def validate_config(cfg: DictConfig, stage: str | None = None) -> None:
             raise ValueError("DiffTS max_points must be at least two")
     if stage == "aggfm":
         settings = cfg.model.aggfm
+        if cfg.data.stage2_frame not in {"cached", "scan_median", "measured_base"}:
+            raise ValueError("stage2_frame must be cached, scan_median or measured_base")
+        if cfg.trainer.selection_metric not in {"chamfer", "attachment"}:
+            raise ValueError("selection_metric must be chamfer or attachment")
+        if settings.variant not in {"slots", "stem_branch"}:
+            raise ValueError("AG-GFM variant must be slots or stem_branch")
+        curves = settings.stem_branch
+        if settings.variant == "stem_branch" and not cfg.trainer.freeze_stage1:
+            raise ValueError("stem_branch requires a frozen Stage 1 encoder")
+        if type(curves.refine) is not bool or (curves.refine and settings.variant != "stem_branch"):
+            raise ValueError("stem_branch.refine requires the stem_branch variant")
+        if type(curves.curve_points) is not int or curves.curve_points < 2:
+            raise ValueError("stem_branch.curve_points must be an integer >= 2")
+        for key in ("branch_voxel_m", "branch_radius_m", "branch_min_length_m", "max_attachment_m"):
+            if not math.isfinite(curves[key]) or curves[key] <= 0:
+                raise ValueError(f"stem_branch.{key} must be finite and positive")
+        if not 0 <= curves.branch_skeleton_probability <= 1:
+            raise ValueError("stem_branch.branch_skeleton_probability must be in [0, 1]")
         if settings.observed_seeds is None:
             settings.observed_seeds = int(cfg.data.max_nodes)
         if type(settings.observed_seeds) is not int or not 1 <= settings.observed_seeds <= int(cfg.data.max_nodes):

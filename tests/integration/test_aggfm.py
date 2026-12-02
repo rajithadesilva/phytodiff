@@ -77,7 +77,8 @@ class AGGFMIntegrationTests(unittest.TestCase):
                         self.assertEqual(graph.plant_id, plant)
                         self.assertEqual(graph.source["view"], view)
                         with np.load(trajectory_path) as trajectory:
-                            self.assertEqual(set(trajectory.files), {"times", "states", "active_slots"})
+                            self.assertEqual(set(trajectory.files), {"times", "states", "active_slots",
+                                                                    "seed_provenance"})
                             np.testing.assert_allclose(trajectory["times"], [0., 0.5, 1.])
                             self.assertEqual(trajectory["states"].shape, (3, 16, 4))
                             self.assertTrue(np.isfinite(trajectory["states"]).all())

@@ -199,8 +199,9 @@ make stage2-train-diffts-points
 make stage2-train-diffts-stage1
 ```
 
-AG-GFM uses up to 128 scan-derived seeds by default. Select it with
-`STAGE2_MODEL=aggfm`.
+AG-GFM uses up to 256 scan-derived seeds by default. Select it with
+`STAGE2_MODEL=aggfm`. The opt-in stem-and-branch variant fits a continuous main
+stem and explicit branch attachments. [Comparison commands](docs/AGGFM.md#stem-and-branch-comparison)
 
 ```bash
 make stage2-train STAGE2_MODEL=aggfm

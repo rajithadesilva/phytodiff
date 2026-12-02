@@ -7,6 +7,89 @@ The commands below use the Docker training service.
 `make help` lists the workflow commands. Use `stage2-train`, `stage2-evaluate`,
 `stage2-infer`, and `stage2-visualize` with `STAGE2_MODEL=aggfm`.
 
+## Stem-and-branch comparison
+
+Select `configs/flow_matching/stem_branch.yaml` to train the opt-in variant. It
+predicts one ordered root-to-tip stem from the frozen Stage 1 encoder, traces
+branch curves from centreline-shifted scan points, and connects them at scored
+positions along parent curves. Unsupported components are recorded in the
+graph diagnostics. The optional refiner learns geometry displacements while
+keeping the traced topology, parent arc fractions, and attachment connectors.
+
+The following commands use the combined dataset, all three views, and the
+same Stage 1 checkpoint. All new runs use scan-median translation, computed from
+valid points before subsampling, and the same per-scan sampling seeds. Use a new
+`study` directory for each comparison. The trainer selects by plant-averaged
+attachment F1 at 20 mm, then lower root distance and skeleton Chamfer.
+
+```bash
+study=outputs/aggfm/stem_branch_study
+stem_config=configs/flow_matching/stem_branch.yaml
+shared='data.stage2_frame=scan_median trainer.selection_metric=attachment'
+
+# 1. Direct stem and branches.
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_CONFIG="$stem_config" \
+  STAGE2_AGGFM_OUTPUT="$study/direct" STAGE2_FLOW_STEPS=5
+
+# 2. Train the geometry refiner on the frozen direct model.
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_CONFIG="$stem_config" \
+  STAGE2_AGGFM_OUTPUT="$study/refined" STAGE2_FLOW_STEPS=5 \
+  STAGE2_AGGFM_OVERRIDES="model.aggfm.stem_branch.refine=true --warm-start $study/direct/best.ckpt"
+
+# 3. Retrain the 256-slot observed-only control in the same input frame.
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT="$study/observed_256" \
+  STAGE2_MAX_NODES=256 \
+  STAGE2_AGGFM_OVERRIDES="$shared model.aggfm.seeds.mode=observed_only model.aggfm.observed_seeds=256"
+
+# 4. Retrain the coverage control and the latest loss settings in this frame.
+coverage="$shared model.aggfm.seeds.mode=adaptive_axial model.aggfm.seeds.activation=coverage"
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT="$study/coverage" \
+  STAGE2_AGGFM_OVERRIDES="$coverage"
+make stage2-train STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT="$study/coverage_parent040_edge003" \
+  STAGE2_AGGFM_OVERRIDES="$coverage model.aggfm.loss.parent=0.4 model.aggfm.loss.edge_vector=0.03"
+```
+
+Run paired evaluations on validation. Compare `plant_averaged` and
+`plant_averaged_by_source_view` in the JSON files. The attachment metrics use
+one-to-one matching conditioned on a matching parent curve, at 10 and 20 mm.
+Stem recall uses uniform sampling along the reference curve. The existing
+node-level metrics are also retained.
+
+```bash
+for run in direct refined; do
+  make stage2-evaluate STAGE2_MODEL=aggfm STAGE2_SPLIT=val \
+    STAGE2_AGGFM_OUTPUT="$study/$run" STAGE2_FLOW_STEPS=5
+done
+
+for run in observed_256 coverage coverage_parent040_edge003; do
+  make stage2-evaluate STAGE2_MODEL=aggfm STAGE2_SPLIT=val \
+    STAGE2_AGGFM_OUTPUT="$study/$run" STAGE2_FLOW_STEPS=20
+done
+
+# Run the refined checkpoint with refinement disabled as an additional paired control.
+make stage2-evaluate STAGE2_MODEL=aggfm STAGE2_SPLIT=val \
+  STAGE2_AGGFM_OUTPUT="$study/refined" STAGE2_FLOW_STEPS=0 \
+  STAGE2_EVAL_OUTPUT="$study/refined/evaluation_val_without_refinement.json"
+
+# Preview and export using the selected experiment.
+make stage2-visualize STAGE2_MODEL=aggfm STAGE2_SPLIT=val \
+  STAGE2_AGGFM_OUTPUT="$study/refined" STAGE2_FLOW_STEPS=5 STAGE2_SELECTED_VIS_COUNT=3
+make stage2-infer STAGE2_MODEL=aggfm STAGE2_AGGFM_OUTPUT="$study/refined" \
+  STAGE2_FLOW_STEPS=5 STAGE2_INPUT=data/dataset/plant_000040/top_down.npz
+```
+
+Use `STAGE2_SPLIT=test` after choosing the configuration on validation.
+When resuming training, pass the same options and
+`STAGE2_RESUME="$study/<run>/last.ckpt"`. For the refined run, keep
+`model.aggfm.stem_branch.refine=true` and omit `--warm-start` on resume.
+
+Standalone exports return XYZ to the supplied NPZ frame. Datasets with a
+measured plant base can train with `data.stage2_frame=measured_base` and a
+`stage2_measured_base_xyz` field in each sample's metadata. At standalone
+inference, `python -m tomato_recon.stage2 infer --model aggfm` also accepts
+`--base-xyz X Y Z` for those checkpoints. The input arrays remain in Z-up metres
+and use the processed NPZ and preprocessing provenance contract.
+
 ## Architecture and supervised objective
 
 1. **Anatomical seeds.** The complete trained Stage 1 `PointEncoder`, including
@@ -401,9 +484,11 @@ docker compose -f docker/docker-compose.yml run --rm train \
 
 Standalone inference reads `plant_id`, `xyz`, `rgb`, `normals`, `point_valid`,
 and `metadata_json` from a processed NPZ. Partial views require view-algorithm
-metadata. Input points must be root-centred in metres with Z up. Exported XYZ
-uses this same frame, and the graph source metadata stores the inverse
-normalization transform.
+metadata. Input points are in metres with Z up. Checkpoints trained in the
+legacy `cached` frame expect root-centred inputs. Scan-median and measured-base
+checkpoints translate their inputs according to their saved frame setting.
+Exported XYZ uses the input frame, and the graph source metadata stores the
+inverse normalization transform.
 
 **Preprocessing audit.** The current full-scan preprocessing subtracts the
 annotated GT skeleton root from scan points and skeleton nodes. Side and
@@ -434,8 +519,9 @@ node recall compares every decoded node to all GT nodes annotated as main stem.
 Matching coverage and survival are reported per seed type where it contributes
 slots, along with the original matched edge and triplet coverage. Numeric
 metrics are averaged overall and by dataset/view.
-Validation still selects checkpoints by skeleton Chamfer on the configured
-validation view.
+Slot-based runs select checkpoints by skeleton Chamfer by default. Setting
+`trainer.selection_metric=attachment` uses plant-averaged attachment F1 and
+validates all training views unless `trainer.validation_view` selects one.
 
 Pillow panels use orange for observed seeds, blue for active axial seeds, and
 faint grey for inactive queries in the initialisation panel. Intermediate

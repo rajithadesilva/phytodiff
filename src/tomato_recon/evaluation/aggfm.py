@@ -4,14 +4,18 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 import time
 
+import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from tomato_recon.data.aggfm import from_sample, sample_points
+from tomato_recon.data.aggfm import from_sample, prepare_input
 from tomato_recon.data.schemas import ORGAN_TYPE_NAMES, OrganType
 from tomato_recon.models.flow_matching.axial import soft_coverage
 from tomato_recon.models.flow_matching.axial_supervision import (
     axial_targets, covered_nodes, main_stem_chain, observed_stem_coverage,
+)
+from tomato_recon.models.flow_matching.curves import (
+    arc_lengths, at_fraction, match_curves, project_onto_curve, reference_curves, tree_curves,
 )
 from tomato_recon.models.flow_matching.losses import chamfer, matched_geometry_losses
 from tomato_recon.models.flow_matching.matching import match_slots
@@ -72,6 +76,7 @@ def metrics(prediction, data, *, threshold_m=0.02):
     }
     result["junction_f1"] = 2 * result["junction_precision"] * result["junction_recall"] / max(
         result["junction_precision"] + result["junction_recall"], 1e-8)
+    result["root_distance_mm"] = 1000 * result["root_distance_m"]
     # Labels come from the original scan. They do not imply visibility in every partial view.
     if data.visibility is not None:
         nearest = distances.min(0).values
@@ -90,6 +95,49 @@ def aggregate(rows):
             if isinstance(value, (int, float)):
                 totals[key].append(value)
     return {key: sum(values) / len(values) for key, values in totals.items()}
+
+
+def anatomy_metrics(prediction, data):
+    graph = prediction.graph
+    predicted = tree_curves(
+        prediction.node_xyz.detach().cpu().numpy(), prediction.parent_index.cpu().tolist(),
+        [node.organ_type for node in graph.nodes],
+        [(edge.parent, edge.child) for edge in graph.edges if edge.edge_type == "attachment"],
+    )
+    targets = reference_curves(data)
+    num_pred, num_gt = max(len(predicted) - 1, 0), max(len(targets) - 1, 0)
+    result = {"predicted_attachment_count": num_pred, "reference_attachment_count": num_gt}
+    for mm in (10, 20):
+        correct = max(len(match_curves(predicted, targets, mm / 1000)) - 1, 0)
+        result[f"attachment_matches_{mm}mm"] = correct
+        if num_pred or num_gt:
+            result[f"attachment_precision_{mm}mm"] = correct / max(num_pred, 1)
+            result[f"attachment_recall_{mm}mm"] = correct / max(num_gt, 1)
+            result[f"attachment_f1_{mm}mm"] = 2 * correct / (num_pred + num_gt)
+    stem = main_stem_chain(data).xyz.detach().cpu().numpy()
+    if len(stem) > 1:
+        # Uniform arc-length sampling prevents dense annotations dominating coverage.
+        count = max(1, int(np.ceil(arc_lengths(stem)[-1] / 0.005)))
+        locations = at_fraction(stem, (np.arange(count) + 0.5) / count)
+        distance = (project_onto_curve(locations, predicted[0].xyz)[0]
+                    if predicted and predicted[0].organ == "main_stem" else np.full(count, np.inf))
+        for mm in (10, 20):
+            result[f"stem_coverage_{mm}mm"] = float(np.mean(distance <= mm / 1000))
+    return result
+
+
+def plant_averages(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row["dataset"], row["source_plant_id"], row["view"])].append(row)
+    by_view = defaultdict(list)
+    by_plant = defaultdict(list)
+    for (source, plant, view), items in groups.items():
+        mean = aggregate(items)
+        by_plant[(source, plant)].append(mean)
+        by_view[f"{source}/{view}"].append(mean)
+    return (aggregate([aggregate(items) for items in by_plant.values()]),
+            {key: aggregate(items) for key, items in by_view.items()}, len(by_plant))
 
 
 def necessity_metrics(bank, targets, threshold):
@@ -182,14 +230,16 @@ def evaluate_dataset(model, encoder, cfg, dataset, *, steps=None, max_samples=No
     sample_total = len(dataset) if max_samples is None else min(len(dataset), max_samples)
     if sample_total <= 0:
         raise ValueError("selected evaluation split/views contain no samples")
+    instances = getattr(getattr(dataset, "full_dataset", None), "instances", ())
+    biological_ids = {(item["dataset"], item["instance_id"]): item["source_plant_id"] for item in instances}
     evaluation_started = time.perf_counter()
     progress_width = 0
     if progress_label is not None:
         progress_width = _print_sample_progress(
             progress_label, 0, sample_total, evaluation_started, progress_width)
     for index in range(sample_total):
-        data = sample_points(from_sample(dataset[index]), int(cfg.model.aggfm.max_points),
-                             int(cfg.seed) + index).to(device)
+        seed = int(cfg.seed) + index if cfg.data.get("stage2_frame", "cached") == "cached" else None
+        data = prepare_input(from_sample(dataset[index]), cfg, seed).to(device)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         started = time.perf_counter()
@@ -197,9 +247,18 @@ def evaluate_dataset(model, encoder, cfg, dataset, *, steps=None, max_samples=No
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         runtime = time.perf_counter() - started
+        source_plant = biological_ids.get((data.dataset, data.plant_id),
+                                         data.metadata.get("source_plant_id", data.plant_id))
         row = {"plant_id": data.plant_id, "dataset": data.dataset, "view": data.view,
-               **metrics(prediction, data), **seed_metrics(seeds, prediction, data, cfg.model.aggfm),
+               "source_plant_id": source_plant,
+               **metrics(prediction, data), **anatomy_metrics(prediction, data),
                "inference_seconds": runtime}
+        if seeds is not None:
+            row.update(seed_metrics(seeds, prediction, data, cfg.model.aggfm))
+        else:
+            details = prediction.graph.postprocessing[0]
+            row.update(unresolved_branches=len(details["unresolved_branches"]),
+                       inferred_attachment_gaps=sum(a["inferred_gap"] for a in details["attachments"]))
         rows.append(row)
         if progress_label is not None:
             progress_width = _print_sample_progress(
@@ -207,6 +266,9 @@ def evaluate_dataset(model, encoder, cfg, dataset, *, steps=None, max_samples=No
     groups = defaultdict(list)
     for row in rows:
         groups[f'{row["dataset"]}/{row["view"]}'].append(row)
+    plant_mean, plant_by_view, plant_count = plant_averages(rows)
     return {"overall": aggregate(rows), "by_source_view": {key: aggregate(items) for key, items in groups.items()},
+            "plant_averaged": plant_mean, "plant_averaged_by_source_view": plant_by_view,
+            "biological_plant_count": plant_count,
             "sample_count": len(rows), "samples": rows,
             "visibility_basis": "original full-scan cached annotations; partial-view visibility is not relabelled"}

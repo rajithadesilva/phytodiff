@@ -16,6 +16,7 @@ HEIGHT_TOLERANCE_M = 1e-6
 class StemChain:
     xyz: Tensor
     extent: Tensor | None = None
+    complete: bool = False
 
 
 @torch.no_grad()
@@ -69,8 +70,8 @@ def main_stem_chain(data) -> StemChain:
     z = points[:, 2]
     extent = z.max() - z[0]
     if extent <= HEIGHT_TOLERANCE_M or z.min() < z[0] - HEIGHT_TOLERANCE_M:
-        return StemChain(points)
-    return StemChain(points, extent)
+        return StemChain(points, complete=True)
+    return StemChain(points, extent, complete=True)
 
 
 def interpolate_axis(stem: StemChain, relative_height: Tensor) -> tuple[Tensor, Tensor]:

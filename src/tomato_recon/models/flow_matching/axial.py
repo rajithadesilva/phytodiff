@@ -32,13 +32,13 @@ def activation_mask(relative_height, logits, coverage, cfg):
     return scores >= float(cfg.necessity_threshold)
 
 
-class AxialSeedGenerator(nn.Module):
-    def __init__(self, global_dim, cfg):
+class AxialCurveHead(nn.Module):
+    def __init__(self, global_dim, cfg, count, *, free_height=False):
         super().__init__()
         self.cfg = cfg.seeds
         self.scale = float(cfg.xyz_scale_m)
         width, heads = int(cfg.hidden_dim), int(cfg.heads)
-        self.queries = nn.Embedding(int(self.cfg.max_axial_queries), width)
+        self.queries = nn.Embedding(count, width)
         self.global_projection = nn.Linear(global_dim, width)
         self.height_embedding = nn.Sequential(nn.Linear(1, width), nn.GELU(), nn.Linear(width, width))
         self.extent_head = nn.Sequential(nn.Linear(2 * width + 3, width), nn.GELU(), nn.Linear(width, 4))
@@ -46,13 +46,11 @@ class AxialSeedGenerator(nn.Module):
         self.self_attention = nn.MultiheadAttention(width, heads, batch_first=True)
         self.cross_norm = nn.LayerNorm(width)
         self.self_norm = nn.LayerNorm(width)
-        self.displacement = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 2))
-        self.necessity_head = nn.Sequential(nn.Linear(2 * width + 4, width), nn.GELU(), nn.Linear(width, 1))
-        self.existence_head = nn.Linear(width, 1)
-        self.organ_head = nn.Linear(width, len(OrganType))
-        self.structure_head = nn.Linear(width, 2)
+        self.displacement = nn.Sequential(
+            nn.Linear(width, width), nn.GELU(), nn.Linear(width, 3 if free_height else 2),
+        )
 
-    def forward(self, output, memory, anchor_xyz, observed):
+    def forward(self, output, memory, anchor_xyz):
         points = output.point_xyz[0]
         lower, upper = points.amin(dim=0), points.amax(dim=0)
         span = upper - lower
@@ -74,10 +72,27 @@ class AxialSeedGenerator(nn.Module):
         queries = self.cross_norm(queries + attended)
         coordinated, _ = self.self_attention(queries, queries, queries, need_weights=False)
         queries = self.self_norm(queries + coordinated)
-        xyz = torch.cat((centre + self.scale * self.displacement(queries), z[:, None]), dim=-1)
+        delta = self.scale * self.displacement(queries)
+        if delta.shape[-1] == 3:
+            z = z + delta[:, 2]
+        xyz = torch.cat((centre + delta[:, :2], z[:, None]), dim=-1)
+        return xyz, queries, height, extent, context
 
+
+class AxialSeedGenerator(AxialCurveHead):
+    def __init__(self, global_dim, cfg):
+        super().__init__(global_dim, cfg, int(cfg.seeds.max_axial_queries))
+        width = int(cfg.hidden_dim)
+        self.necessity_head = nn.Sequential(nn.Linear(2 * width + 4, width), nn.GELU(), nn.Linear(width, 1))
+        self.existence_head = nn.Linear(width, 1)
+        self.organ_head = nn.Linear(width, len(OrganType))
+        self.structure_head = nn.Linear(width, 2)
+
+    def forward(self, output, memory, anchor_xyz, observed):
+        xyz, queries, height, extent, context = super().forward(output, memory, anchor_xyz)
         sigma = float(self.cfg.coverage_sigma_m)
         coverage, nearest = soft_coverage(xyz, observed.state[:, :3], observed.stem_confidence, sigma)
+        points = output.point_xyz[0]
         shifted = points + output.centreline_offset[0]
         distance = torch.cdist(xyz.float(), shifted.float())
         local_weights = (-0.5 * (distance / sigma).square()).exp()

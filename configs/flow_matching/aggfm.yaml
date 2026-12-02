@@ -3,8 +3,10 @@ stage2_model: aggfm
 data:
   dataset: combined
   pcl_types: [full, top_down, side]
+  stage2_frame: cached
 model:
   aggfm:
+    variant: slots
     max_points: 8192
     observed_seeds: null  # Provisional observed cap. Defaults to data.max_nodes.
     min_seed_distance_m: 0.001
@@ -19,6 +21,14 @@ model:
     active_logit: 3.0
     inactive_logit: -3.0
     anatomical_embedding: true
+    stem_branch:
+      curve_points: 24
+      branch_voxel_m: 0.004
+      branch_radius_m: 0.025
+      branch_min_length_m: 0.015
+      branch_skeleton_probability: 0.25
+      max_attachment_m: 0.035
+      refine: false
     seeds:
       mode: observed_only
       max_axial_queries: 64
@@ -65,6 +75,7 @@ trainer:
   gradient_clip: 1.0
   validation_interval: 1
   validation_view: null
+  selection_metric: chamfer
   early_stop_patience: 20
 output:
   dir: outputs/aggfm/${data.dataset}

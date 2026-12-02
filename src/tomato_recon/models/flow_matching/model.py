@@ -8,6 +8,19 @@ from .seeds import AnatomicalSeeds, Seeds, SeedType, diverse_indices, retain_obs
 from .transformer import QueryTransformer
 
 
+def pool_memory(output, projection, cfg):
+    xyz, features = output.point_xyz[0], output.point_features[0]
+    # Spatial pooling into nearest sampled anchors. All input features contribute.
+    indices = diverse_indices(xyz, xyz.new_ones(len(xyz)), int(cfg.memory_points))
+    with torch.no_grad():
+        assignment = torch.cdist(xyz.float(), xyz[indices].float()).argmin(-1)
+    pooled = features.new_zeros((len(indices), features.shape[-1]))
+    pooled.index_add_(0, assignment, features)
+    counts = torch.bincount(assignment, minlength=len(indices)).clamp_min(1)[:, None]
+    anchors = xyz[indices]
+    return projection(torch.cat((pooled / counts, anchors / cfg.xyz_scale_m), -1)), anchors
+
+
 class AGGFMModel(nn.Module):
     def __init__(self, point_dim, cfg, *, global_dim=None, max_nodes=None):
         super().__init__()
@@ -28,17 +41,7 @@ class AGGFMModel(nn.Module):
 
     def condition(self, output):
         observed = self.seeds(output)
-        xyz, features = output.point_xyz[0], output.point_features[0]
-        # Spatial pooling into nearest sampled anchors. All input features contribute.
-        indices = diverse_indices(xyz, xyz.new_ones(len(xyz)), int(self.cfg.memory_points))
-        with torch.no_grad():
-            assignment = torch.cdist(xyz.float(), xyz[indices].float()).argmin(-1)
-        pooled = features.new_zeros((len(indices), features.shape[-1]))
-        pooled.index_add_(0, assignment, features)
-        counts = torch.bincount(assignment, minlength=len(indices)).clamp_min(1)[:, None]
-        pooled = pooled / counts
-        anchors = xyz[indices]
-        memory = self.memory_projection(torch.cat((pooled, anchors / self.cfg.xyz_scale_m), -1))
+        memory, anchors = pool_memory(output, self.memory_projection, self.cfg)
         if self.axial is None:
             return observed, memory
 

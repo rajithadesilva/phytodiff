@@ -1,0 +1,11 @@
+data:
+  stage2_frame: scan_median
+model:
+  aggfm:
+    variant: stem_branch
+inference:
+  flow_steps: 5
+trainer:
+  selection_metric: attachment
+output:
+  dir: outputs/aggfm/stem_branch

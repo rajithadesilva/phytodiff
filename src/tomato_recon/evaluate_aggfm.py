@@ -22,7 +22,9 @@ def evaluate(checkpoint, output, *, split="test", dataset=None, views=None, proc
     samples = PointCloudViewDataset(root, split=split, dataset=selection, pcl_types=selected_views)
     report = evaluate_dataset(model, encoder, cfg, samples, steps=steps)
     report.update(schema="aggfm-evaluation", stage2_model="aggfm", split=split,
-                  matching_threshold_m=0.02, dataset=selection, pcl_types=list(selected_views))
+                  matching_threshold_m=0.02, attachment_thresholds_m=[0.01, 0.02], dataset=selection,
+                  pcl_types=list(selected_views), input_frame=cfg.data.get("stage2_frame", "cached"),
+                  variant=cfg.model.aggfm.get("variant", "slots"))
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n")
@@ -41,7 +43,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     report = evaluate(args.checkpoint, args.output, split=args.split, dataset=args.dataset,
                        views=args.pcl_types, processed_root=args.processed_root, steps=args.steps)
-    print(json.dumps(report["overall"], indent=2))
+    summary = "overall" if report["input_frame"] == "cached" else "plant_averaged"
+    print(json.dumps(report[summary], indent=2))
 
 
 if __name__ == "__main__":
