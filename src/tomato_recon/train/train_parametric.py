@@ -77,7 +77,7 @@ def fitted_parameter_tensor(batch, device: torch.device) -> torch.Tensor:
 
 
 def main(argv: list[str] | None = None) -> None:
-    raise RuntimeError("Stages 3–5 await DiffTS stage 2 integration")
+    raise RuntimeError("Stage 4 training requires a Stage 2 implementation")
     cfg, known = load_config("parametric", argv)
     seed_everything(int(cfg.seed), bool(cfg.trainer.deterministic))
     device = select_device(cfg)

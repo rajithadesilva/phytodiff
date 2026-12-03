@@ -7,9 +7,9 @@ from tomato_recon.models.pipeline import TomatoReconstructionPipeline
 
 
 class PipelineIntegrationTests(unittest.TestCase):
-    def test_later_pipeline_reports_pending_diffts_integration(self) -> None:
+    def test_full_pipeline_requires_stage2(self) -> None:
         cfg, _ = load_config("infer")
-        with self.assertRaisesRegex(RuntimeError, "await DiffTS"):
+        with self.assertRaisesRegex(RuntimeError, "requires a Stage 2 implementation"):
             TomatoReconstructionPipeline(cfg)
 
 

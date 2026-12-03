@@ -44,8 +44,8 @@ def derive_traits(graph: PlantGraph, geometry: PlantGeometry) -> dict[str, Any]:
 
 
 class TomatoReconstructionPipeline(nn.Module):
-    """The full reconstruction pipeline awaits variable-length DiffTS integration."""
+    """The full reconstruction pipeline requires Stage 2 integration."""
 
     def __init__(self, cfg: DictConfig) -> None:
         super().__init__()
-        raise RuntimeError("Stages 3–5 await DiffTS stage 2 integration")
+        raise RuntimeError("Full reconstruction requires a Stage 2 implementation")

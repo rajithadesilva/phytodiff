@@ -42,13 +42,6 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "data.pcl_type"):
             load_config("encoder", ["data.pcl_type=top_down"])
 
-        diffusion_cfg, _ = load_config("diffusion")
-        self.assertEqual(diffusion_cfg.model.encoder.name, "kpconvx")
-        self.assertEqual(
-            diffusion_cfg.model.encoder.checkpoint,
-            "outputs/stage1_ablation_1/combined/kpconvx/best.ckpt",
-        )
-
     def test_stage1_registry_has_only_supported_models(self) -> None:
         self.assertEqual(set(list_backbones()), {"pointnext", "sonata_ptv3", "kpconvx"})
         for removed in ("ptv3", "litept"):

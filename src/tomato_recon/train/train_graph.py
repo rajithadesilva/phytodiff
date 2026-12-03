@@ -4,16 +4,12 @@ import sys
 import json
 
 import torch
-from scipy.optimize import linear_sum_assignment
 
 from tomato_recon.config import load_config
 from tomato_recon.data.schemas import SkeletonPrediction
 from tomato_recon.evaluation.graph_metrics import graph_metrics
 from tomato_recon.models.encoders.base import PointEncoder
 from tomato_recon.models.encoders.registry import create_backbone_from_config
-from tomato_recon.models.diffusion.model import ConditionalSkeletonDenoiser
-from tomato_recon.models.diffusion.sampling import sample_skeleton
-from tomato_recon.models.diffusion.scheduler import DiffusionScheduler
 from tomato_recon.models.graph.edge_head import BiologicalGraphModel, graph_training_loss
 from tomato_recon.models.graph.decode import decode_plant_graph
 from tomato_recon.train.common import (
@@ -34,28 +30,8 @@ from tomato_recon.train.common import (
 )
 
 
-def align_predicted_nodes(prediction: SkeletonPrediction, batch) -> tuple[torch.Tensor, torch.Tensor]:
-    aligned_xyz = batch.node_xyz.clone()
-    aligned_flow = batch.parent_flow.clone()
-    for batch_index in range(len(batch.plant_ids)):
-        predicted_slots = prediction.valid_mask[batch_index].nonzero(as_tuple=False).flatten()
-        target_slots = batch.node_valid[batch_index].nonzero(as_tuple=False).flatten()
-        if not len(predicted_slots) or not len(target_slots):
-            continue
-        cost = torch.cdist(
-            prediction.node_xyz[batch_index, predicted_slots],
-            batch.node_xyz[batch_index, target_slots],
-        )
-        predicted_row, target_column = linear_sum_assignment(cost.detach().cpu().numpy())
-        source = predicted_slots[torch.as_tensor(predicted_row, device=predicted_slots.device)]
-        target = target_slots[torch.as_tensor(target_column, device=target_slots.device)]
-        aligned_xyz[batch_index, target] = prediction.node_xyz[batch_index, source]
-        aligned_flow[batch_index, target] = prediction.parent_flow[batch_index, source]
-    return aligned_xyz, aligned_flow
-
-
 def main(argv: list[str] | None = None) -> None:
-    raise RuntimeError("Stages 3–5 await DiffTS stage 2 integration")
+    raise RuntimeError("Stage 3 training requires a Stage 2 implementation")
     cfg, known = load_config("graph", argv)
     seed_everything(int(cfg.seed), bool(cfg.trainer.deterministic))
     device = select_device(cfg)
@@ -64,20 +40,7 @@ def main(argv: list[str] | None = None) -> None:
     encoder = PointEncoder(backbone, int(cfg.model.encoder.num_semantic_classes)).to(device)
     encoder_hash = maybe_load_upstream(cfg.model.encoder.checkpoint, encoder, batch.samples[0], cfg)
     encoder.requires_grad_(False).eval()
-    diffusion = ConditionalSkeletonDenoiser(
-        int(cfg.model.diffusion.max_nodes),
-        int(cfg.model.encoder.output_dim),
-        int(cfg.model.encoder.global_dim),
-        int(cfg.model.diffusion.hidden_dim),
-        int(cfg.model.diffusion.layers),
-        int(cfg.model.diffusion.heads),
-        int(cfg.model.diffusion.local_neighbors),
-    ).to(device)
-    diffusion_hash = maybe_load_upstream(
-        cfg.model.diffusion.checkpoint, diffusion, batch.samples[0], cfg
-    )
-    diffusion.requires_grad_(False).eval()
-    scheduler = DiffusionScheduler(int(cfg.model.diffusion.train_timesteps)).to(device)
+    upstream = {"encoder": encoder_hash} if encoder_hash else {}
     model = BiologicalGraphModel(
         int(cfg.model.encoder.output_dim), int(cfg.model.graph.hidden_dim),
         int(cfg.model.graph.knn_candidates), float(cfg.model.graph.max_edge_length_m)
@@ -117,23 +80,10 @@ def main(argv: list[str] | None = None) -> None:
                 encoded = encoder(
                     batch.xyz, torch.cat([batch.rgb, batch.normals], -1), batch.point_valid
                 )
-            if progress > 2 / 3 and diffusion_hash:
-                with torch.no_grad():
-                    predicted = sample_skeleton(
-                        diffusion,
-                        scheduler,
-                        encoded,
-                        batch.point_valid,
-                        sample_steps=int(cfg.model.diffusion.sample_steps),
-                        existence_threshold=float(cfg.model.diffusion.existence_threshold),
-                        nms_distance_m=float(cfg.model.diffusion.nms_distance_m),
-                        min_nodes=int(cfg.model.diffusion.min_nodes),
-                        seed=int(cfg.seed) + epoch,
-                    )
-                noisy_xyz, noisy_flow = align_predicted_nodes(predicted, batch)
-            else:
-                noisy_xyz = batch.node_xyz + noise_std * torch.randn_like(batch.node_xyz) * batch.node_valid[..., None]
-                noisy_flow = batch.parent_flow + noise_std * 20 * torch.randn_like(batch.parent_flow)
+            noisy_xyz = batch.node_xyz + (
+                noise_std * torch.randn_like(batch.node_xyz) * batch.node_valid[..., None]
+            )
+            noisy_flow = batch.parent_flow + noise_std * 20 * torch.randn_like(batch.parent_flow)
             noisy_flow = torch.where(
                 batch.parent_flow.norm(dim=-1, keepdim=True) > 0,
                 torch.nn.functional.normalize(noisy_flow, dim=-1),
@@ -179,11 +129,7 @@ def main(argv: list[str] | None = None) -> None:
                 sample=batch.samples[0],
                 epoch=epoch,
                 metrics=metrics,
-                upstream={
-                    name: value
-                    for name, value in {"encoder": encoder_hash, "diffusion": diffusion_hash}.items()
-                    if value
-                },
+                upstream=upstream,
             )
     assert scores is not None and skeleton is not None
     if batch.samples[0].graph_target is not None:
@@ -204,11 +150,7 @@ def main(argv: list[str] | None = None) -> None:
         sample=batch.samples[0],
         epoch=epoch,
         metrics=metrics,
-        upstream={
-            name: value
-            for name, value in {"encoder": encoder_hash, "diffusion": diffusion_hash}.items()
-            if value
-        },
+        upstream=upstream,
     )
     write_metrics(output_dir, metrics)
     print(f"graph checkpoint: {output_dir / 'best.ckpt'}")

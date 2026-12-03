@@ -5,6 +5,6 @@ import pytest
 from tomato_recon.infer import main
 
 
-def test_legacy_multistage_inference_reports_pending_integration() -> None:
-    with pytest.raises(RuntimeError, match="await DiffTS"):
+def test_full_reconstruction_requires_stage2() -> None:
+    with pytest.raises(RuntimeError, match="requires a Stage 2 implementation"):
         main([])

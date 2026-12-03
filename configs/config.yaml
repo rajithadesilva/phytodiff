@@ -57,7 +57,6 @@ trainer:
   validation_split: val
 
 inference:
-  num_diffusion_samples: 1
   seed: ${seed}
   continuous_refinement_steps: 0
 

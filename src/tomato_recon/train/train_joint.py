@@ -42,7 +42,7 @@ def _limit_rows(*values: torch.Tensor, limit: int) -> tuple[torch.Tensor, ...]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    raise RuntimeError("Stages 3–5 await DiffTS stage 2 integration")
+    raise RuntimeError("Stage 5 training requires a Stage 2 implementation")
     cfg, known = load_config("joint", argv)
     seed_everything(int(cfg.seed), bool(cfg.trainer.deterministic))
     device = select_device(cfg)
@@ -50,15 +50,15 @@ def main(argv: list[str] | None = None) -> None:
     model = TomatoReconstructionPipeline(cfg).to(device)
     upstream = {}
     for name, module in (
-        ("encoder", model.encoder), ("diffusion", model.denoiser),
-        ("graph", model.graph_model), ("parametric", model.parametric_decoder)
+        ("encoder", model.encoder),
+        ("graph", model.graph_model),
+        ("parametric", model.parametric_decoder),
     ):
         path = cfg.model[name].get("checkpoint")
         digest = maybe_load_upstream(path, module, batch.samples[0], cfg)
         if digest:
             upstream[name] = digest
     model.encoder.requires_grad_(False)
-    model.denoiser.requires_grad_(False)
     # Discrete graph decoding remains stop-gradient; tune continuous parameter heads conservatively.
     parameters = list(model.graph_model.node_head.parameters()) + list(model.parametric_decoder.parameters())
     optimizer = torch.optim.AdamW(parameters, lr=float(cfg.trainer.learning_rate))
@@ -90,7 +90,6 @@ def main(argv: list[str] | None = None) -> None:
     )
     model.train()
     model.encoder.eval()
-    model.denoiser.eval()
     loader = create_training_loader(cfg)
     best_loss = float("inf")
     metrics = {}
