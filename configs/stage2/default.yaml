@@ -1,0 +1,94 @@
+paths:
+  output_root: outputs/stage2
+
+fruit:
+  enabled: false
+
+data:
+  max_points: 20000
+
+stage2:
+  model: easlf
+  run: null
+  freeze_stage1: true
+  encoder_checkpoint: null
+  ae_checkpoint: null
+  predictor_checkpoint: null
+  checkpoint: null
+  autoencoder:
+    latent_tokens: 32
+    latent_dim: 128
+    hidden_dim: 128
+    heads: 8
+    layers: 4
+    global_token: false
+    topology: true
+    anatomy_input: false
+    junction: false
+    anatomy_output: false
+  predictor:
+    hidden_dim: 128
+    heads: 8
+    layers: 4
+    point_features: true
+    global_features: true
+    semantic: false
+    skeleton: false
+    offset: false
+    junction: false
+    normalise_latent: false
+    latent_weight: 1.0
+    graph_weight: 1.0
+  uncertainty:
+    hidden_dim: 128
+    sigma_min: 0.02
+    sigma_max: 2.0
+    initial_sigma: 0.2
+    per_channel: false
+    regularisation: 0.001
+    joint_predictor: false
+  flow:
+    variant: evidence_adaptive
+    hidden_dim: 128
+    heads: 8
+    layers: 4
+    fixed_sigma: 0.2
+    steps: 20
+    solver: heun
+    joint_source: false
+    joint_nll_weight: 0.1
+    graph_weight: 1.0
+    preserve_weight: null
+    observation_weight: null
+    confidence_power: 1.0
+    probability_min: 0.5
+    max_candidates: 512
+    huber_m: 0.01
+  graph_loss:
+    chamfer: 10.0
+    coordinate: 10.0
+    existence: 1.0
+    cardinality: 1.0
+    parent: 1.0
+    root: 1.0
+    edge_vector: 10.0
+    junction: 0.0
+    organ: 0.0
+    role: 0.0
+  matching:
+    root: 0.0
+    junction: 0.0
+  evaluation:
+    split: test
+    thresholds_m: [0.005, 0.01, 0.02]
+    match_threshold_m: 0.01
+    existence_threshold: 0.5
+    hypotheses: 1
+    vis_count: 5
+    trace_fractions: [0.25, 0.5, 0.75]
+    azimuth_deg: 35
+    elevation_deg: 15
+
+trainer:
+  lr_decay: 1.0
+  gradient_clip: 1.0

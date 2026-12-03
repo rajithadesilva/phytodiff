@@ -132,6 +132,82 @@ stage1-compare-datasets: ## Compare training/evaluation datasets (Ablation 3).
 		--max-epochs $(STAGE1_EPOCHS) \
 		--batch-size $(STAGE1_ABLATION_BATCH_SIZE) $(STAGE1_ABLATION3_RESUME)
 
+## Stage 2: evidence-adaptive structural latent flow (Docker)
+
+STAGE2_MODEL ?= easlf
+STAGE2_DATASET ?= combined
+STAGE2_PCL_TYPES ?= full
+STAGE2_PROCESSED_ROOT ?= $(DATASET_ROOT)
+STAGE2_ENCODER_CHECKPOINT ?=
+STAGE2_AE_CHECKPOINT ?=
+STAGE2_PREDICTOR_CHECKPOINT ?=
+STAGE2_CHECKPOINT ?=
+STAGE2_FREEZE_STAGE1 ?= true
+STAGE2_EPOCHS ?= 50
+STAGE2_BATCH_SIZE ?= 1
+STAGE2_LEARNING_RATE ?= 0.001
+STAGE2_MAX_POINTS ?= 20000
+STAGE2_MAX_NODES ?= 256
+STAGE2_LATENT_TOKENS ?= 32
+STAGE2_LATENT_DIM ?= 128
+STAGE2_FLOW_STEPS ?= 20
+STAGE2_FLOW_VARIANT ?= evidence_adaptive
+STAGE2_RESUME ?=
+STAGE2_OVERRIDES ?=
+STAGE2_OUTPUT_ROOT ?= outputs/stage2
+STAGE2_SPLIT ?= test
+STAGE2_VIS_COUNT ?= 5
+
+stage2_empty :=
+stage2_space := $(stage2_empty) $(stage2_empty)
+stage2_comma := ,
+STAGE2_ARGS = "data.dataset=$(STAGE2_DATASET)" \
+	"data.pcl_types=[$(subst $(stage2_space),$(stage2_comma),$(strip $(STAGE2_PCL_TYPES)))]" \
+	"data.processed_root=$(STAGE2_PROCESSED_ROOT)" "paths.output_root=$(STAGE2_OUTPUT_ROOT)" \
+	"stage2.model=$(STAGE2_MODEL)" "stage2.freeze_stage1=$(STAGE2_FREEZE_STAGE1)" \
+	"data.max_points=$(STAGE2_MAX_POINTS)" "data.max_nodes=$(STAGE2_MAX_NODES)" \
+	"stage2.autoencoder.latent_tokens=$(STAGE2_LATENT_TOKENS)" \
+	"stage2.autoencoder.latent_dim=$(STAGE2_LATENT_DIM)" \
+	"stage2.flow.variant=$(STAGE2_FLOW_VARIANT)" "stage2.flow.steps=$(STAGE2_FLOW_STEPS)" \
+	"trainer.max_epochs=$(STAGE2_EPOCHS)" "trainer.batch_size=$(STAGE2_BATCH_SIZE)" \
+	"trainer.learning_rate=$(STAGE2_LEARNING_RATE)" "stage2.evaluation.split=$(STAGE2_SPLIT)" \
+	"stage2.evaluation.vis_count=$(STAGE2_VIS_COUNT)" \
+	$(if $(STAGE2_ENCODER_CHECKPOINT),"stage2.encoder_checkpoint=$(STAGE2_ENCODER_CHECKPOINT)") \
+	$(if $(STAGE2_AE_CHECKPOINT),"stage2.ae_checkpoint=$(STAGE2_AE_CHECKPOINT)") \
+	$(if $(STAGE2_PREDICTOR_CHECKPOINT),"stage2.predictor_checkpoint=$(STAGE2_PREDICTOR_CHECKPOINT)") \
+	$(if $(STAGE2_CHECKPOINT),"stage2.checkpoint=$(STAGE2_CHECKPOINT)")
+STAGE2_TRAIN_RESUME = $(if $(STAGE2_RESUME),--resume "$(STAGE2_RESUME)")
+
+.PHONY: stage2-train-ae stage2-train-predictor stage2-train-uncertainty stage2-train-flow
+.PHONY: stage2-train stage2-evaluate stage2-infer stage2-visualize check-smoke-stage2
+
+stage2-train-ae: ## Train the complete-skeleton structural autoencoder.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 train-ae $(STAGE2_ARGS) $(STAGE2_TRAIN_RESUME) $(STAGE2_OVERRIDES)
+
+stage2-train-predictor: ## Train the deterministic observation-to-latent predictor.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 train-predictor $(STAGE2_ARGS) $(STAGE2_TRAIN_RESUME) $(STAGE2_OVERRIDES)
+
+stage2-train-uncertainty: ## Calibrate the conditional latent source variance.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 train-uncertainty $(STAGE2_ARGS) $(STAGE2_TRAIN_RESUME) $(STAGE2_OVERRIDES)
+
+stage2-train-flow: ## Train the selected latent-flow variant.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 train-flow $(STAGE2_ARGS) $(STAGE2_TRAIN_RESUME) $(STAGE2_OVERRIDES)
+
+stage2-train: ## Train the phase selected by STAGE2_MODEL.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 train $(STAGE2_ARGS) $(STAGE2_TRAIN_RESUME) $(STAGE2_OVERRIDES)
+
+stage2-evaluate: ## Evaluate a Stage 2 checkpoint by dataset and view.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 evaluate $(STAGE2_ARGS) $(STAGE2_OVERRIDES)
+
+stage2-infer: ## Export Stage 2 predictions from processed views or an observation NPZ.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 infer $(STAGE2_ARGS) $(STAGE2_OVERRIDES)
+
+stage2-visualize: ## Render held-out Stage 2 reconstructions and flow trajectories.
+	$(TRAIN_RUN) python -u -m tomato_recon.stage2 visualize $(STAGE2_ARGS) $(STAGE2_OVERRIDES)
+
+check-smoke-stage2: ## Run lightweight synthetic Stage 2 tests in Docker.
+	$(TRAIN_RUN) python -m pytest -q tests/unit/test_stage2.py tests/integration/test_stage2.py
+
 ## Tests (Docker)
 
 check-tests: ## Run the complete unit/integration suite in Docker.

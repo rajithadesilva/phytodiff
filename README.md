@@ -6,14 +6,14 @@ incomplete observations, represent it as a biological graph, and generate organ
 geometry that can be aligned with the observed scan.
 
 The project follows a five-stage pipeline. The current workflows train and
-evaluate the Stage 1 encoder.
+evaluate the Stage 1 encoder and the standalone Stage 2 skeleton reconstruction models.
 
 ## Pipeline overview
 
 | Stage | Purpose | Current status |
 | --- | --- | --- |
 | **1. Point cloud encoding** | Extract point and global features, semantic labels, skeleton probabilities, centreline offsets, and junction probabilities. | Implemented; active development and evaluation. |
-| **2. Skeleton generation** | Reconstruct skeleton nodes and parent relationships, including structure missing from partial observations. | Awaiting a new implementation. |
+| **2. Skeleton generation** | Reconstruct skeleton nodes and parent relationships from complete or partial observations. | EA-SLF training, evaluation, inference, and visualisation are implemented. |
 | **3. Biological graph construction** | Assign anatomical types and roles, score connections, and enforce biological graph constraints. | Supporting modules exist; integration pending. |
 | **4. Parametric organ decoding** | Group graph structure into organs and predict stem, leaf, and optional fruit parameters. | Supporting modules exist; integration pending. |
 | **5. Geometry generation and alignment** | Generate organ surfaces and align the reconstructed plant with the input scan through geometric and structural objectives. | Supporting modules exist; integration pending. |
@@ -56,7 +56,7 @@ compatible NVIDIA driver and NVIDIA Container Toolkit; raw data and outputs are
 mounted into the containers rather than copied into the image.
 
 Run `make` or `make help` to see the command catalogue for data preparation,
-Stage 1, and tests.
+Stages 1 and 2, and tests.
 
 ### Build and check the environment
 
@@ -148,6 +148,30 @@ Ablation 2 uses the validation-selected architecture from Ablation 1. See
 [training and evaluation](docs/TRAINING.md) for experiment configuration,
 checkpoint resume, metrics, and visualisation options.
 
+## Stage 2: structural skeleton reconstruction
+
+EA-SLF learns a latent representation from complete training skeletons. A
+deterministic predictor maps Stage 1 point and global features into that latent
+space. The conditional flow starts from a sampled latent state and refines it
+before decoding a rooted skeleton. Learned uncertainty can guide the size of the
+refinement. Whether this improves occluded branch recovery is an experimental
+question.
+
+```bash
+make stage2-train-ae STAGE2_DATASET=tomatowur
+make stage2-train-predictor STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES=top_down \
+  STAGE2_ENCODER_CHECKPOINT=outputs/encoder/combined/kpconvx/best.ckpt
+make stage2-train-uncertainty STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES=top_down
+make stage2-train-flow STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES=top_down
+make stage2-evaluate STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES=top_down
+make stage2-visualize STAGE2_DATASET=tomatowur STAGE2_PCL_TYPES=top_down
+make check-smoke-stage2
+```
+
+The default workflow uses each phase's validation-selected checkpoint. See the
+[Stage 2 training guide](docs/TRAINING.md#7-train-stage-2) for explicit checkpoint
+paths, ablations, evaluation, and target-free inference.
+
 ## Configuration and reproducibility
 
 Configuration starts with [configs/config.yaml](configs/config.yaml), then merges
@@ -158,6 +182,7 @@ are:
 | --- | --- |
 | Dataset preparation and source selection | `configs/data/` |
 | Stage 1 encoders | `configs/encoder/` |
+| Stage 2 skeleton reconstruction | `configs/stage2/default.yaml` |
 | Biological graph model | `configs/graph/` |
 | Parametric organs | `configs/parametric/` |
 | Joint geometry/alignment experiments | `configs/experiment/` |
@@ -178,6 +203,7 @@ configs/                 Dataset, model, and experiment configurations
 src/tomato_recon/
   data/                  Source adapters, preprocessing, views, and shared schemas
   models/encoders/       Stage 1 backbones and prediction heads
+  models/stage2/         Structural latents, conditional flow, and skeleton decoding
   models/graph/          Biological graph components
   models/parametric/     Parametric organ components
   geometry/              Curves, tubes, leaves, and other geometry utilities
@@ -200,7 +226,8 @@ make check-tests
 ```
 
 Tests cover dataset and view contracts, Stage 1 predictions and checkpoint
-compatibility, and the graph, geometry, and export components.
+compatibility, the Stage 2 training and inference workflow, and the graph,
+geometry, and export components.
 
 ## Documentation
 
